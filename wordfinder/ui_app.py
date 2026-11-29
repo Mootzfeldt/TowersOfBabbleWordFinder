@@ -359,14 +359,15 @@ def build_nicegui_app():
             ]
             order_sign = -1 if self.descending else 1
             if self.group_by_length:
-                def sort_key(rec: UnitRecord):
+                def grouped_sort_key(rec: UnitRecord):
                     score = sum((val * s) for k, s in inv_scales if (val := rec.get_positive_stat_change(k)) is not None)
                     return (order_sign * rec.length, order_sign * score, -rec.scrabble, rec.word)
+                results.sort(key=grouped_sort_key)
             else:
                 def sort_key(rec: UnitRecord):
                     score = sum((val * s) for k, s in inv_scales if (val := rec.get_positive_stat_change(k)) is not None)
                     return (order_sign * score, -rec.scrabble, rec.word)
-            results.sort(key=sort_key)
+                results.sort(key=sort_key)
 
         def _find_exact_valid_word(self, matches: List[UnitRecord]) -> Optional[UnitRecord]:
             exact = "".join(ch for ch in self.applied_query["available_letters"].lower() if ("a" <= ch <= "z") or ch in ("?", "*"))

@@ -2,7 +2,6 @@
 
 import json
 import threading
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import (
@@ -690,15 +689,15 @@ class UnitDatabase:
         get_val = extractors.get(sort_by) or (lambda r: sp if (sp := r._special_val(sort_by)) is not None else r._delta_val(sort_by))
 
         if group_by_length:
-            def stat_key(r: UnitRecord):
+            def grouped_stat_key(r: UnitRecord):
                 v = get_val(r)
                 return (len_sign * r.length, 1, 0.0, -r.scrabble, r.word) if v is None else (len_sign * r.length, 0, val_sign * v, -r.scrabble, r.word)
+            results.sort(key=grouped_stat_key)
         else:
             def stat_key(r: UnitRecord):
                 v = get_val(r)
                 return (1, 0.0, -r.scrabble, r.word) if v is None else (0, val_sign * v, -r.scrabble, r.word)
-
-        results.sort(key=stat_key)
+            results.sort(key=stat_key)
 
 
 GLOBAL_DB = UnitDatabase()

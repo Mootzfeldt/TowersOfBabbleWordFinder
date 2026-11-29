@@ -71,7 +71,19 @@ def normalize_user_data(data: Any) -> Dict[str, Any]:
     normalized["dictionary_url"] = normalize_dictionary_url(
         data.get("dictionary_url", DEFAULT_DICTIONARY_URL)
     )
+    raw_folder = data.get("game_folder", "")
+    normalized["game_folder"] = raw_folder.strip().strip('"').strip("'").strip() if isinstance(raw_folder, str) else ""
     return normalized
+
+
+def read_saved_game_folder() -> str:
+    path = resolve_user_data_path()
+    if not path.is_file():
+        return ""
+    try:
+        return load_user_data_json(path).get("game_folder", "")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return ""
 
 
 def load_user_data_json(path: Path) -> Dict[str, Any]:
