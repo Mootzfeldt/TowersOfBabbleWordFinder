@@ -764,3 +764,10 @@ dist/TowersOfBabbleWordFinder/_internal/webview/lib/runtimes/win-x64/native/WebV
 dist/TowersOfBabbleWordFinder/_internal/webview/lib/runtimes/win-x86/native/WebView2Loader.dll
 dist/TowersOfBabbleWordFinder/_internal/yaml/_yaml.cp315-win_amd64.pyd
 dist/TowersOfBabbleWordFinder/_internal/yarl/_quoting_c.cp315-win_amd64.pyd
+TowersOfBabbleWordFinderV4.zip
+dist/TowersOfBabbleWordFinder/game_data/blacklist.txt
+dist/TowersOfBabbleWordFinder/game_data/cursed_words.json
+dist/TowersOfBabbleWordFinder/game_data/semantic.json
+dist/TowersOfBabbleWordFinder/game_data/units.json
+dist/TowersOfBabbleWordFinder/game_data/upgrades.json
+build_release.bat
