@@ -1,0 +1,776 @@
+"""Unit data model, fast search/sort engine, and background database loader."""
+
+import json
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .config import (
+    CHAR_BITS,
+    EFFECT_RESOURCE_ORDER,
+    HARVESTER_DEFAULTS,
+    KIND_LOOKUP,
+    STAT_FILTER_BITS,
+    TOWER_DEFAULTS,
+    fmt_num,
+    normalize_kind,
+    pretty_name,
+)
+from .storage import parse_word_list, resolve_app_directory, resolve_blacklist_path
+
+_BIT_DAMAGE = STAT_FILTER_BITS["damage"]
+_BIT_DPS = STAT_FILTER_BITS["dps"]
+_BIT_ATTACK_SPEED = STAT_FILTER_BITS["attack_speed"]
+_BIT_TOUGHNESS = STAT_FILTER_BITS["toughness"]
+_BIT_ARMOR = STAT_FILTER_BITS["armor"]
+_BIT_RANGE = STAT_FILTER_BITS["range"]
+_BIT_HARVEST_AMOUNT = STAT_FILTER_BITS["harvest_amount"]
+_BIT_HARVEST_SPEED = STAT_FILTER_BITS["harvest_speed"]
+_BIT_CURSE = STAT_FILTER_BITS["curse"]
+
+_TOWER_DEFAULT_DPS = TOWER_DEFAULTS["dps"]
+_TOWER_DMG_POS = TOWER_DEFAULTS["damage"] + 0.01
+_TOWER_DPS_POS = _TOWER_DEFAULT_DPS + 0.01
+_TOWER_SPD_POS = TOWER_DEFAULTS["attackSpeed"] + 0.01
+_TOWER_HP_TAG = TOWER_DEFAULTS["health"] + 0.1
+_TOWER_HP_POS = TOWER_DEFAULTS["health"] + 0.01
+_TOWER_ARM_POS = TOWER_DEFAULTS["armor"] + 0.01
+_TOWER_RNG_POS = TOWER_DEFAULTS["range"] + 0.01
+_HARV_HP_TAG = HARVESTER_DEFAULTS["health"] + 0.1
+_HARV_HP_POS = HARVESTER_DEFAULTS["health"] + 0.01
+_HARV_RNG_POS = HARVESTER_DEFAULTS["harvestRange"] + 0.01
+_HARV_AMT_POS = HARVESTER_DEFAULTS["harvestAmount"] + 0.01
+_HARV_INT_TAG = HARVESTER_DEFAULTS["harvestInterval"] - 0.01
+_HARV_SPD_POS = (1.0 / HARVESTER_DEFAULTS["harvestInterval"]) + 0.01
+
+
+class UnitRecord:
+    """Pre-indexed representation of a single Towers of Babble unit."""
+
+    __slots__ = (
+        "word", "word_upper", "length", "mask", "kind", "scrabble",
+        "damage", "range", "attack_interval", "attack_speed", "attacks_per_second", "dps",
+        "health", "armor", "is_cursed", "curse_effects",
+        "harvest_amount", "harvest_interval", "harvest_speed", "harvest_rate",
+        "harvest_types", "harvest_range", "harvest_resources",
+        "specials", "deltas", "effect_tags", "_preview_stats", "_positive_stat_mask",
+    )
+
+    def __init__(self, u: Dict[str, Any]):
+        get = u.get
+        raw_word = get("word", "")
+        w = raw_word.strip().lower() if type(raw_word) is str else str(raw_word).strip().lower()
+        self.word = w
+        self.word_upper = w.upper()
+        self.length = len(w)
+
+        mask = 0
+        char_bits = CHAR_BITS
+        for ch in w:
+            bit = char_bits.get(ch)
+            if bit is not None:
+                mask |= bit
+        self.mask = mask
+
+        raw_kind = get("kind", "TOWER")
+        kind = KIND_LOOKUP.get(raw_kind) if type(raw_kind) is str else None
+        self.kind: str = kind if kind is not None else normalize_kind(raw_kind)
+        kind = self.kind
+
+        raw_scrabble = get("scrabble", 0)
+        self.scrabble: int = raw_scrabble if type(raw_scrabble) is int else int(raw_scrabble)
+
+        is_cursed = bool(get("isCursed", False))
+        self.is_cursed: bool = is_cursed
+        raw_curse = get("curseEffects") if is_cursed else None
+        curse_effects: Tuple[str, ...] = tuple([str(e) for e in raw_curse]) if raw_curse else ()
+        self.curse_effects = curse_effects
+
+        raw_specials = get("specials")
+        specials: Tuple[Tuple[str, float], ...] = (
+            tuple([(str(s.get("name", "")), float(s.get("value", 0.0))) for s in raw_specials])
+            if raw_specials else ()
+        )
+        raw_deltas = get("deltas")
+        deltas: Tuple[Tuple[str, str, float], ...] = (
+            tuple([(str(d.get("stat", "")), str(d.get("op", "")), float(d.get("value", 0.0))) for d in raw_deltas])
+            if raw_deltas else ()
+        )
+
+        damage = rng = attack_interval = attack_speed = attacks_per_second = dps = None
+        health = armor = harvest_amount = harvest_interval = harvest_speed = harvest_rate = harvest_range = None
+        harvest_types: Optional[int] = None
+        harvest_resources: Tuple[str, ...] = ()
+
+        tags: Set[str] = set()
+        pos_mask = 0
+        base_covered_mask = _BIT_CURSE
+
+        if is_cursed:
+            tags.add("curse")
+            if curse_effects:
+                tags.update(curse_effects)
+            pos_mask |= _BIT_CURSE
+
+        if kind == "TOWER":
+            if (v := get("damage")) is not None:
+                damage = float(v)
+                base_covered_mask |= _BIT_DAMAGE
+                if damage > _TOWER_DMG_POS:
+                    tags.add("damage")
+                    pos_mask |= _BIT_DAMAGE
+            if (v := get("range")) is not None:
+                rng = float(v)
+                base_covered_mask |= _BIT_RANGE
+                if rng > _TOWER_RNG_POS:
+                    tags.add("range")
+                    pos_mask |= _BIT_RANGE
+            if (v := get("attackInterval")) is not None:
+                attack_interval = float(v)
+                if attack_interval > 0:
+                    attack_speed = 1.0 / attack_interval + 1.0
+                    attacks_per_second = ((attack_speed if attack_speed > 0.01 else 0.01) / 2.0) ** 0.78
+                    base_covered_mask |= _BIT_ATTACK_SPEED
+                    if attack_speed > _TOWER_SPD_POS:
+                        tags.add("attack_speed")
+                        pos_mask |= _BIT_ATTACK_SPEED
+            if (v := get("health")) is not None:
+                health = float(v)
+                base_covered_mask |= _BIT_TOUGHNESS
+                if health > _TOWER_HP_POS:
+                    pos_mask |= _BIT_TOUGHNESS
+                    if health > _TOWER_HP_TAG:
+                        tags.add("toughness")
+            raw_armor = get("armor")
+            armor = float(raw_armor) if raw_armor is not None else 0.0
+            base_covered_mask |= _BIT_ARMOR
+            if armor > _TOWER_ARM_POS:
+                tags.add("armor")
+                pos_mask |= _BIT_ARMOR
+
+            if damage is not None and attacks_per_second is not None:
+                crit_stat = 0.0
+                for sp_name, val in specials:
+                    if sp_name == "crit":
+                        crit_stat = val
+                        break
+                dps = damage * attacks_per_second * (1.1 + 0.007 * crit_stat)
+                base_covered_mask |= _BIT_DPS
+                if dps > _TOWER_DPS_POS:
+                    pos_mask |= _BIT_DPS
+
+        elif kind == "HARVESTER":
+            if (v := get("health")) is not None:
+                health = float(v)
+                base_covered_mask |= _BIT_TOUGHNESS
+                if health > _HARV_HP_POS:
+                    pos_mask |= _BIT_TOUGHNESS
+                    if health > _HARV_HP_TAG:
+                        tags.add("toughness")
+            if (v := get("armor")) is not None:
+                armor = float(v)
+                base_covered_mask |= _BIT_ARMOR
+                if armor > 0.01:
+                    tags.add("armor")
+                    pos_mask |= _BIT_ARMOR
+            if (v := get("harvestAmount")) is not None:
+                harvest_amount = float(v)
+                base_covered_mask |= _BIT_HARVEST_AMOUNT
+                if harvest_amount > _HARV_AMT_POS:
+                    tags.add("harvest_amount")
+                    pos_mask |= _BIT_HARVEST_AMOUNT
+            if (v := get("harvestInterval")) is not None:
+                harvest_interval = float(v)
+                if harvest_interval > 0:
+                    harvest_speed = 1.0 / harvest_interval
+                    if harvest_amount is not None:
+                        harvest_rate = harvest_amount / harvest_interval
+                    base_covered_mask |= _BIT_HARVEST_SPEED
+                    if harvest_speed > _HARV_SPD_POS:
+                        pos_mask |= _BIT_HARVEST_SPEED
+                if harvest_interval < _HARV_INT_TAG:
+                    tags.add("harvest_speed")
+            if (v := get("harvestTypes")) is not None:
+                harvest_types = int(v)
+            if (v := get("harvestRange")) is not None:
+                harvest_range = float(v)
+                base_covered_mask |= _BIT_RANGE
+                if harvest_range > _HARV_RNG_POS:
+                    tags.add("range")
+                    pos_mask |= _BIT_RANGE
+            if (raw_res := get("harvestResources")):
+                harvest_resources = tuple(raw_res)
+                for res in harvest_resources:
+                    tags.add(f"res:{res}")
+
+        if deltas or specials:
+            seen_mask = base_covered_mask
+            filter_bits = STAT_FILTER_BITS
+            for stat, op, value in deltas:
+                tags.add(stat)
+                bit = filter_bits.get(stat)
+                if bit is not None and not (seen_mask & bit):
+                    seen_mask |= bit
+                    change = value - 1.0 if (op == "mult" or op.lower() == "mult") else value
+                    if change > 0.01:
+                        pos_mask |= bit
+            for name, value in specials:
+                tags.add(name)
+                bit = filter_bits.get(name)
+                if bit is not None and not (seen_mask & bit):
+                    seen_mask |= bit
+                    if value > 0.01:
+                        pos_mask |= bit
+
+        self.damage = damage
+        self.range = rng
+        self.attack_interval = attack_interval
+        self.attack_speed = attack_speed
+        self.attacks_per_second = attacks_per_second
+        self.dps = dps
+        self.health = health
+        self.armor = armor
+        self.harvest_amount = harvest_amount
+        self.harvest_interval = harvest_interval
+        self.harvest_speed = harvest_speed
+        self.harvest_rate = harvest_rate
+        self.harvest_types = harvest_types
+        self.harvest_range = harvest_range
+        self.harvest_resources = harvest_resources
+        self.specials = specials
+        self.deltas = deltas
+        self.effect_tags = frozenset(tags)
+        self._preview_stats: Optional[List[Tuple[str, str, str]]] = None
+        self._positive_stat_mask = pos_mask
+
+    def _special_val(self, name: str) -> Optional[float]:
+        return next((val for sp_name, val in self.specials if sp_name == name), None)
+
+    def _delta_val(self, stat_name: str) -> Optional[float]:
+        return next((val for stat, _, val in self.deltas if stat == stat_name), None)
+
+    def _base_stat_change(self, stat_key: str) -> Optional[float]:
+        if self.kind == "TOWER":
+            if stat_key == "damage" and self.damage is not None:
+                return self.damage - TOWER_DEFAULTS["damage"]
+            if stat_key == "dps" and self.dps is not None:
+                return self.dps - _TOWER_DEFAULT_DPS
+            if stat_key == "attack_speed" and self.attack_speed is not None:
+                return self.attack_speed - TOWER_DEFAULTS["attackSpeed"]
+            if stat_key in ("toughness", "health") and self.health is not None:
+                return self.health - TOWER_DEFAULTS["health"]
+            if stat_key == "armor" and self.armor is not None:
+                return self.armor - TOWER_DEFAULTS["armor"]
+            if stat_key == "range" and self.range is not None:
+                return self.range - TOWER_DEFAULTS["range"]
+        elif self.kind == "HARVESTER":
+            if stat_key in ("toughness", "health") and self.health is not None:
+                return self.health - HARVESTER_DEFAULTS["health"]
+            if stat_key == "armor" and self.armor is not None:
+                return self.armor
+            if stat_key == "range" and self.harvest_range is not None:
+                return self.harvest_range - HARVESTER_DEFAULTS["harvestRange"]
+            if stat_key == "harvest_amount" and self.harvest_amount is not None:
+                return self.harvest_amount - HARVESTER_DEFAULTS["harvestAmount"]
+            if stat_key == "harvest_speed" and self.harvest_speed is not None:
+                return self.harvest_speed - (1.0 / HARVESTER_DEFAULTS["harvestInterval"])
+        return None
+
+    def get_positive_stat_change(self, stat_key: str) -> Optional[float]:
+        """Return a positive stat improvement for the filter chips, if present."""
+        if stat_key == "curse":
+            return 1.0 if self.is_cursed else None
+        base_change = self._base_stat_change(stat_key)
+        if base_change is not None:
+            return base_change if base_change > 0.01 else None
+        for stat, op, value in self.deltas:
+            if stat == stat_key:
+                change = value - 1.0 if op.lower() == "mult" else value
+                return change if change > 0.01 else None
+        sp = self._special_val(stat_key)
+        return sp if (sp is not None and sp > 0.01) else None
+
+    def get_stat_value(self, stat_key: str) -> Optional[float]:
+        """Return the numeric value for stat/effect sorting or preview, or None."""
+        if stat_key == "damage":
+            return self.damage if self.damage is not None else self._delta_val("damage")
+        if stat_key == "dps":
+            return self.dps
+        if stat_key == "attack_speed":
+            return self.attack_speed if self.attack_speed is not None else self._delta_val("attack_speed")
+        if stat_key in ("toughness", "health"):
+            return self.health if self.health is not None else self._delta_val("toughness")
+        if stat_key == "armor":
+            if self.armor is not None and (self.armor > 0 or self.kind == "TOWER"):
+                return self.armor
+            return self._delta_val("armor")
+        if stat_key == "range":
+            if self.range is not None:
+                return self.range
+            return self.harvest_range if self.harvest_range is not None else self._delta_val("range")
+        if stat_key == "harvest_amount":
+            return self.harvest_amount if self.harvest_amount is not None else self._delta_val("harvest_amount")
+        if stat_key == "harvest_speed":
+            return self.harvest_speed if self.harvest_speed is not None else self._delta_val("harvest_speed")
+        if stat_key == "harvest_rate":
+            return self.harvest_rate
+        if stat_key == "harvest_types":
+            return float(self.harvest_types) if self.harvest_types is not None else None
+        sp = self._special_val(stat_key)
+        return sp if sp is not None else self._delta_val(stat_key)
+
+    def get_preview_stats(self, priority_stat_key: Optional[str] = None) -> List[Tuple[str, str, str]]:
+        """Return up to 3 preview stats as (val_text, label_text, tone)."""
+        if self._preview_stats is None:
+            self._preview_stats = self._compute_default_preview()
+        if priority_stat_key and priority_stat_key not in ("points", "alphabetical"):
+            val = self.get_stat_value(priority_stat_key)
+            if val is not None:
+                item = self._format_priority_stat(priority_stat_key, val)
+                if item:
+                    return ([item] + [x for x in self._preview_stats if x[1] != item[1]])[:3]
+        return self._preview_stats[:3]
+
+    def _format_priority_stat(self, stat_key: str, val: float) -> Tuple[str, str, str]:
+        prefix = "+" if self.kind == "MOD" else ""
+        if stat_key == "damage":
+            tone = "pos" if (self.kind == "MOD" or val > 5.01) else ("neg" if val < 4.99 else "neutral")
+            return (f"{prefix}{fmt_num(val, 1)}", "Damage", tone)
+        if stat_key == "dps":
+            tone = "pos" if val > _TOWER_DPS_POS else ("neg" if val < _TOWER_DEFAULT_DPS - 0.01 else "neutral")
+            return (fmt_num(val, 1), "DPS", tone)
+        if stat_key == "attack_speed":
+            if self.kind == "TOWER":
+                delta = val - TOWER_DEFAULTS["attackSpeed"]
+                tone = "pos" if delta > 0.01 else ("neg" if delta < -0.01 else "neutral")
+                return (f"+{fmt_num(delta, 2)}" if delta > 0 else fmt_num(delta, 2), "Attack Speed", tone)
+            return (f"+{fmt_num(val, 2)}", "Attack Speed", "pos")
+        if stat_key in ("toughness", "health"):
+            if self.kind == "MOD":
+                return (f"+{fmt_num(val, 1)}", "HP", "pos")
+            dflt = 100.0 if self.kind == "TOWER" else 120.0
+            tone = "pos" if val > dflt + 0.1 else ("neg" if val < dflt - 0.1 else "neutral")
+            return (fmt_num(val, 0), "HP", tone)
+        if stat_key == "armor":
+            tone = "pos" if (self.kind == "MOD" or val > 1.01) else ("neg" if self.kind == "TOWER" and val < 0.99 else "neutral")
+            return (f"{prefix}{fmt_num(val, 1)}", "Armor", tone)
+        if stat_key == "range":
+            if self.kind == "MOD":
+                return (f"+{fmt_num(val, 2)}", "Range", "pos")
+            dflt = 4.0 if self.kind == "TOWER" else 3.0
+            tone = "pos" if val > dflt + 0.01 else ("neg" if val < dflt - 0.01 else "neutral")
+            return (fmt_num(val, 1), "Range", tone)
+        if stat_key == "harvest_amount":
+            tone = "pos" if (self.kind == "MOD" or val > 2.01) else ("neg" if val < 1.99 else "neutral")
+            return (f"{prefix}{fmt_num(val, 1)}", "Harvest Amount", tone)
+        if stat_key == "harvest_speed":
+            if self.kind == "HARVESTER":
+                base = 1.0 / 3.2
+                tone = "pos" if val > base + 0.01 else ("neg" if val < base - 0.01 else "neutral")
+                return (f"{fmt_num(val, 2)}/s", "Harvest Speed", tone)
+            return (f"+{fmt_num(val, 2)}", "Harvest Speed", "pos")
+        if stat_key == "harvest_rate":
+            base = 2.0 / 3.2
+            tone = "pos" if val > base + 0.01 else ("neg" if val < base - 0.01 else "neutral")
+            return (f"{fmt_num(val, 2)}/s", "Harvest Rate", tone)
+        if stat_key == "harvest_types":
+            return (fmt_num(val, 0), "Resource Types", "pos" if val > 1 else "neutral")
+        return (f"+{fmt_num(val, 2)}", pretty_name(stat_key), "pos")
+
+    def _compute_default_preview(self) -> List[Tuple[str, str, str]]:
+        items: List[Tuple[str, str, str]] = []
+        if self.kind == "TOWER":
+            items.extend((f"+{fmt_num(val, 2)}", pretty_name(name), "pos") for name, val in self.specials)
+            pos_checks = [
+                (self.damage, TOWER_DEFAULTS["damage"], 0.01, lambda v: fmt_num(v, 1), "Damage"),
+                (self.attack_speed, TOWER_DEFAULTS["attackSpeed"], 0.01, lambda v: f"+{fmt_num(v - TOWER_DEFAULTS['attackSpeed'], 2)}", "Attack Speed"),
+                (self.range, TOWER_DEFAULTS["range"], 0.01, lambda v: fmt_num(v, 1), "Range"),
+                (self.health, TOWER_DEFAULTS["health"], 0.1, lambda v: fmt_num(v, 0), "HP"),
+                (self.armor, TOWER_DEFAULTS["armor"], 0.01, lambda v: fmt_num(v, 1), "Armor"),
+            ]
+            for val, dflt, eps, fmt, lbl in pos_checks:
+                if val is not None and val > dflt + eps:
+                    items.append((fmt(val), lbl, "pos"))
+            neg_checks = [
+                (self.damage, TOWER_DEFAULTS["damage"], 0.01, lambda v: fmt_num(v, 1), "Damage"),
+                (self.attack_speed, TOWER_DEFAULTS["attackSpeed"], 0.01, lambda v: fmt_num(v - TOWER_DEFAULTS["attackSpeed"], 2), "Attack Speed"),
+                (self.range, TOWER_DEFAULTS["range"], 0.01, lambda v: fmt_num(v, 1), "Range"),
+                (self.health, TOWER_DEFAULTS["health"], 0.1, lambda v: fmt_num(v, 0), "HP"),
+                (self.armor, TOWER_DEFAULTS["armor"], 0.01, lambda _v: "0", "Armor"),
+            ]
+            for val, dflt, eps, fmt, lbl in neg_checks:
+                if val is not None and val < dflt - eps:
+                    items.append((fmt(val), lbl, "neg"))
+            return items[:3]
+
+        if self.kind == "HARVESTER":
+            if self.harvest_resources:
+                items.append(("/".join(r.title() for r in self.harvest_resources), "", "pos" if len(self.harvest_resources) > 1 else "neutral"))
+            items.extend((f"+{fmt_num(val, 2)}", pretty_name(name), "pos") for name, val in self.specials)
+            if self.harvest_amount is not None and self.harvest_interval is not None:
+                boosted = self.harvest_amount > HARVESTER_DEFAULTS["harvestAmount"] + 0.01 or self.harvest_interval < HARVESTER_DEFAULTS["harvestInterval"] - 0.01
+                reduced = self.harvest_amount < HARVESTER_DEFAULTS["harvestAmount"] - 0.01 or self.harvest_interval > HARVESTER_DEFAULTS["harvestInterval"] + 0.01
+                if boosted or reduced:
+                    items.append((f"{fmt_num(self.harvest_amount, 1)}/{fmt_num(self.harvest_interval, 2)}s", "Harvest", "pos" if boosted else "neg"))
+            if len(items) < 3 and self.harvest_range is not None and abs(self.harvest_range - 3.0) > 0.01:
+                items.append((fmt_num(self.harvest_range, 1), "Range", "pos" if self.harvest_range > 3.0 else "neg"))
+            if len(items) < 3 and self.health is not None and abs(self.health - 120.0) > 0.1:
+                items.append((fmt_num(self.health, 0), "HP", "pos" if self.health > 120.0 else "neg"))
+            if len(items) < 3 and self.armor is not None and self.armor > 0.01:
+                items.append((fmt_num(self.armor, 1), "Armor", "pos"))
+            return items[:3]
+
+        if not self.deltas:
+            return [("—", "No effects", "neutral")]
+        return [
+            (f"×{fmt_num(val, 3)}" if op == "mult" else f"+{fmt_num(val, 2)}", pretty_name(stat), "pos")
+            for stat, op, val in self.deltas[:3]
+        ]
+
+
+class UnitDatabase:
+    """Loads, indexes, filters, and sorts Towers of Babble units."""
+
+    def __init__(self):
+        self.units: List[UnitRecord] = []
+        self.available_tags: Set[str] = set()
+        self.revision: int = 0
+        self._base_records: List[UnitRecord] = []
+        self._extra_records: List[UnitRecord] = []
+        self.blacklist_path = resolve_blacklist_path()
+        self.blacklisted_words: Set[str] = set()
+        self.blacklist_size_bytes: Optional[int] = None
+        self.blacklist_loaded = False
+        self._blacklist_checked = False
+        self.source_path: str = ""
+        self.source_size_bytes: Optional[int] = None
+        self.extra_source_path: str = ""
+        self.extra_source_size_bytes: Optional[int] = None
+        self.max_len: int = 15
+
+    def ensure_blacklist_loaded(self) -> None:
+        if self._blacklist_checked:
+            return
+        self._blacklist_checked = True
+        try:
+            if self.blacklist_path.is_file():
+                contents = self.blacklist_path.read_bytes()
+                self.blacklisted_words = parse_word_list(contents.decode("utf-8"))
+                self.blacklist_size_bytes = len(contents)
+                self.blacklist_loaded = True
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"Could not load {self.blacklist_path.name}: {exc}")
+
+    @staticmethod
+    def _parse_records(data: Any) -> List[UnitRecord]:
+        raw_units = data.get("units", []) if isinstance(data, dict) else data
+        unit_record = UnitRecord
+        records: List[UnitRecord] = []
+        append = records.append
+        for u in raw_units:
+            if (type(u) is dict or isinstance(u, dict)) and "word" in u:
+                rec = unit_record(u)
+                if rec.word:
+                    append(rec)
+        return records
+
+    def load_data(self, data: Any, source_label: str = "", source_size_bytes: Optional[int] = None, *, refresh: bool = True) -> int:
+        self.ensure_blacklist_loaded()
+        self._base_records = self._parse_records(data)
+        self.source_path = source_label
+        self.source_size_bytes = source_size_bytes
+        if refresh:
+            self._refresh_records()
+            return len(self.units)
+        return len(self._base_records)
+
+    def load_extra_data(self, data: Any, source_label: str = "", source_size_bytes: Optional[int] = None, *, refresh: bool = True) -> int:
+        self.ensure_blacklist_loaded()
+        self._extra_records = self._parse_records(data)
+        self.extra_source_path = source_label
+        self.extra_source_size_bytes = source_size_bytes
+        if not refresh:
+            return len(self._extra_records)
+        self._refresh_records()
+        base_ids = {id(r) for r in self._base_records}
+        return sum(1 for r in self.units if id(r) not in base_ids)
+
+    def load_blacklist_data(self, contents: str, source_size_bytes: Optional[int] = None) -> int:
+        self._blacklist_checked = True
+        self.blacklisted_words = parse_word_list(contents)
+        self.blacklist_size_bytes = source_size_bytes if source_size_bytes is not None else len(contents.encode("utf-8"))
+        self.blacklist_loaded = True
+        self._refresh_records()
+        return len(self.units)
+
+    def _refresh_records(self) -> None:
+        self.ensure_blacklist_loaded()
+        records: List[UnitRecord] = []
+        append = records.append
+        tags: Set[str] = set()
+        tags_update = tags.update
+        max_len = 2
+        blacklisted = self.blacklisted_words
+        base_words: Set[str] = set()
+        base_add = base_words.add
+
+        for rec in self._base_records:
+            w = rec.word
+            base_add(w)
+            if w in blacklisted:
+                continue
+            append(rec)
+            tags_update(rec.effect_tags)
+            if rec.length > max_len:
+                max_len = rec.length
+
+        if self._extra_records:
+            extra_words: Set[str] = set()
+            extra_add = extra_words.add
+            for rec in self._extra_records:
+                w = rec.word
+                if w in base_words or w in extra_words:
+                    continue
+                extra_add(w)
+                if w in blacklisted:
+                    continue
+                append(rec)
+                tags_update(rec.effect_tags)
+                if rec.length > max_len:
+                    max_len = rec.length
+
+        self.units = records
+        self.available_tags = tags
+        self.max_len = max_len
+        self.revision += 1
+
+    def get_ordered_effect_options(self) -> Dict[str, str]:
+        opts: Dict[str, str] = {"": "Any effect / resource"}
+        seen: Set[str] = set()
+        for key in EFFECT_RESOURCE_ORDER:
+            if key in self.available_tags:
+                opts[key] = pretty_name(key)
+                seen.add(key)
+        for key in sorted(self.available_tags - seen):
+            opts[key] = pretty_name(key)
+        return opts
+
+    def search(
+        self,
+        available_letters: str = "",
+        starts_with: str = "",
+        ends_with: str = "",
+        contains: str = "",
+        in_order: bool = False,
+        exact_amount: bool = False,
+        length_filter: Optional[int] = None,
+        kind_filters: Optional[Set[str]] = None,
+        effect_filter: str = "",
+        favorites_only: bool = False,
+        favorites: Optional[Set[str]] = None,
+        used_only: bool = False,
+        hide_used: bool = False,
+        used_words: Optional[Set[str]] = None,
+        sort_by: str = "points",
+        descending: bool = True,
+        group_by_length: bool = False,
+        include_two_letter_words: bool = False,
+        sort_results: bool = True,
+    ) -> List[UnitRecord]:
+        avail_clean = "".join(ch for ch in available_letters.lower() if ("a" <= ch <= "z") or ch in ("?", "*"))
+        starts = "".join(ch for ch in starts_with.lower() if "a" <= ch <= "z")
+        ends = "".join(ch for ch in ends_with.lower() if "a" <= ch <= "z")
+        cont = "".join(ch for ch in contains.lower() if "a" <= ch <= "z")
+
+        use_rack = bool(avail_clean)
+        wildcards = avail_clean.count("?") + avail_clean.count("*")
+        rack_letters = [ch for ch in avail_clean if "a" <= ch <= "z"]
+        rack_len = len(rack_letters) + wildcards
+        rack_counts: Dict[str, int] = {}
+        rack_mask = 0
+        for ch in rack_letters:
+            rack_counts[ch] = rack_counts.get(ch, 0) + 1
+            rack_mask |= 1 << (ord(ch) - 97)
+        not_rack_mask = ~rack_mask
+
+        cont_counts: Dict[str, int] = {}
+        for ch in cont:
+            cont_counts[ch] = cont_counts.get(ch, 0) + 1
+
+        fav_set = favorites or set()
+        used_set = used_words or set()
+        results: List[UnitRecord] = []
+
+        for rec in self.units:
+            if not include_two_letter_words and rec.length == 2:
+                continue
+            if favorites_only and rec.word not in fav_set:
+                continue
+            if used_only and rec.word not in used_set:
+                continue
+            if hide_used and rec.word in used_set:
+                continue
+            if kind_filters is not None and rec.kind not in kind_filters:
+                continue
+            if length_filter is not None and rec.length != length_filter:
+                continue
+
+            if use_rack:
+                if rec.length > rack_len:
+                    continue
+                w = rec.word
+                if wildcards == 0:
+                    if (rec.mask & not_rack_mask) or any(w.count(ch) > rack_counts[ch] for ch in set(w)):
+                        continue
+                else:
+                    needed = 0
+                    for ch in set(w):
+                        diff = w.count(ch) - rack_counts.get(ch, 0)
+                        if diff > 0:
+                            needed += diff
+                            if needed > wildcards:
+                                break
+                    if needed > wildcards:
+                        continue
+
+            if effect_filter and effect_filter not in rec.effect_tags:
+                continue
+
+            w = rec.word
+            if (starts and not w.startswith(starts)) or (ends and not w.endswith(ends)):
+                continue
+            if cont:
+                if in_order and cont not in w:
+                    continue
+                if exact_amount and any(w.count(ch) != cnt for ch, cnt in cont_counts.items()):
+                    continue
+                if not exact_amount and not in_order and any(w.count(ch) < cnt for ch, cnt in cont_counts.items()):
+                    continue
+
+            results.append(rec)
+
+        if sort_results:
+            self._sort_results(results, sort_by=sort_by, descending=descending, group_by_length=group_by_length)
+        return results
+
+    def _sort_results(self, results: List[UnitRecord], sort_by: str, descending: bool, group_by_length: bool) -> None:
+        if sort_by == "alphabetical":
+            if group_by_length:
+                if descending:
+                    results.sort(key=lambda r: (-r.length, r.word))
+                else:
+                    results.sort(key=lambda r: r.word, reverse=True)
+                    results.sort(key=lambda r: r.length)
+            else:
+                results.sort(key=lambda r: r.word, reverse=(not descending))
+            return
+
+        if sort_by == "points":
+            if group_by_length:
+                results.sort(key=(lambda r: (-r.length, -r.scrabble, r.word)) if descending else (lambda r: (r.length, r.scrabble, r.word)))
+            else:
+                results.sort(key=(lambda r: (-r.scrabble, -r.length, r.word)) if descending else (lambda r: (r.scrabble, r.length, r.word)))
+            return
+
+        val_sign = -1 if descending else 1
+        len_sign = -1 if descending else 1
+        extractors = {
+            "damage": lambda r: r.damage if r.damage is not None else r._delta_val("damage"),
+            "dps": lambda r: r.dps,
+            "attack_speed": lambda r: r.attack_speed if r.attack_speed is not None else r._delta_val("attack_speed"),
+            "toughness": lambda r: r.health if r.health is not None else r._delta_val("toughness"),
+            "health": lambda r: r.health if r.health is not None else r._delta_val("toughness"),
+            "armor": lambda r: r.armor if (r.armor is not None and (r.armor > 0 or r.kind == "TOWER")) else r._delta_val("armor"),
+            "range": lambda r: r.range if r.range is not None else (r.harvest_range if r.harvest_range is not None else r._delta_val("range")),
+            "harvest_amount": lambda r: r.harvest_amount if r.harvest_amount is not None else r._delta_val("harvest_amount"),
+            "harvest_speed": lambda r: r.harvest_speed if r.harvest_speed is not None else r._delta_val("harvest_speed"),
+            "harvest_rate": lambda r: r.harvest_rate,
+            "harvest_types": lambda r: float(r.harvest_types) if r.harvest_types is not None else None,
+        }
+        get_val = extractors.get(sort_by) or (lambda r: sp if (sp := r._special_val(sort_by)) is not None else r._delta_val(sort_by))
+
+        if group_by_length:
+            def stat_key(r: UnitRecord):
+                v = get_val(r)
+                return (len_sign * r.length, 1, 0.0, -r.scrabble, r.word) if v is None else (len_sign * r.length, 0, val_sign * v, -r.scrabble, r.word)
+        else:
+            def stat_key(r: UnitRecord):
+                v = get_val(r)
+                return (1, 0.0, -r.scrabble, r.word) if v is None else (0, val_sign * v, -r.scrabble, r.word)
+
+        results.sort(key=stat_key)
+
+
+GLOBAL_DB = UnitDatabase()
+DB_LOAD_EVENT = threading.Event()
+_DB_AUTOLOAD_STARTED = False
+
+
+def is_autoload_started() -> bool:
+    return _DB_AUTOLOAD_STARTED
+
+
+def autoload_database() -> Optional[str]:
+    try:
+        GLOBAL_DB.ensure_blacklist_loaded()
+        roots = list(dict.fromkeys((resolve_app_directory(), Path.cwd())))
+        loaded_paths: List[str] = []
+
+        for path in (r / n for r in roots for n in ("units.json", "units_2.json")):
+            if not path.is_file():
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+                data = json.loads(raw_bytes)
+                raw_units = data.get("units") if isinstance(data, dict) else data
+                if not isinstance(raw_units, list):
+                    raise ValueError("JSON must contain a list of units.")
+                if GLOBAL_DB.load_data(data, source_label=str(path), source_size_bytes=len(raw_bytes), refresh=False) == 0:
+                    raise ValueError("No word records were found.")
+                loaded_paths.append(str(path))
+                break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                print(f"Could not load {path.name}: {exc}")
+
+        for path in (r / "cursed_words.json" for r in roots):
+            if not path.is_file():
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+                data = json.loads(raw_bytes)
+                raw_units = data.get("units") if isinstance(data, dict) else data
+                if not isinstance(raw_units, list):
+                    raise ValueError("JSON must contain a list of units.")
+                count = GLOBAL_DB.load_extra_data(data, source_label=str(path), source_size_bytes=len(raw_bytes), refresh=False)
+                if count == 0 or not any(rec.is_cursed for rec in GLOBAL_DB._extra_records):
+                    GLOBAL_DB._extra_records = []
+                    GLOBAL_DB.extra_source_path = ""
+                    GLOBAL_DB.extra_source_size_bytes = None
+                    raise ValueError("No cursed towers were found.")
+                loaded_paths.append(str(path))
+                break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                print(f"Could not load {path.name}: {exc}")
+
+        if loaded_paths:
+            GLOBAL_DB._refresh_records()
+        return " + ".join(loaded_paths) if loaded_paths else None
+    finally:
+        DB_LOAD_EVENT.set()
+
+
+def start_autoload_in_background() -> threading.Thread:
+    global _DB_AUTOLOAD_STARTED
+    _DB_AUTOLOAD_STARTED = True
+    DB_LOAD_EVENT.clear()
+
+    def _loader() -> None:
+        loaded = autoload_database()
+        if loaded:
+            print(f"Loaded {len(GLOBAL_DB.units):,} units from {loaded}")
+        else:
+            print("No units.json found automatically — use the settings menu to load files.")
+
+    thread = threading.Thread(target=_loader, name="babble-db-autoload", daemon=True)
+    thread.start()
+    return thread

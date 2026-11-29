@@ -26,3 +26,11 @@ user_data.json
 user_data.json
 TowersOfBabbleWordFinderV2.zip
 TowersOfBabbleWordFinderV3.zip
+wordfinder/__pycache__/__init__.cpython-315.pyc
+wordfinder/__pycache__/database.cpython-315.pyc
+wordfinder/__pycache__/config.cpython-315.pyc
+wordfinder/__pycache__/native_window.cpython-315.pyc
+wordfinder/__pycache__/solver.cpython-315.pyc
+wordfinder/__pycache__/storage.cpython-315.pyc
+wordfinder/__pycache__/styles.cpython-315.pyc
+wordfinder/__pycache__/ui_app.cpython-315.pyc

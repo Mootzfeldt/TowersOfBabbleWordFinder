@@ -1,0 +1,92 @@
+"""App directory resolution, user_data.json persistence, and file validators."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Set
+
+from .config import DEFAULT_DICTIONARY_URL, normalize_dictionary_url
+
+
+def resolve_app_directory() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def resolve_user_data_path() -> Path:
+    app_dir = resolve_app_directory()
+    return app_dir / "user_data.json" if os.access(str(app_dir), os.W_OK) else Path.home() / "user_data.json"
+
+
+def resolve_legacy_favorites_path() -> Path:
+    candidate = resolve_app_directory() / "favorites.txt"
+    return candidate if candidate.is_file() else Path.home() / "favorites.txt"
+
+
+def resolve_blacklist_path() -> Path:
+    return resolve_app_directory() / "blacklist.txt"
+
+
+def parse_word_list(contents: str) -> Set[str]:
+    return {line.strip().lower() for line in contents.splitlines() if line.strip()}
+
+
+def normalize_user_data(data: Any) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("User data must be a JSON object.")
+    if "favorites" not in data:
+        raise ValueError("User data must include a 'favorites' list.")
+
+    favorites = data["favorites"]
+    if not isinstance(favorites, list) or any(not isinstance(w, str) for w in favorites):
+        raise ValueError("'favorites' must be a list of words.")
+
+    used_words = data.get("used_words", [])
+    if not isinstance(used_words, list) or any(not isinstance(w, str) for w in used_words):
+        raise ValueError("'used_words' must be a list of words.")
+
+    normalized = dict(data)
+    normalized.setdefault("version", 1)
+    normalized["favorites"] = sorted({w.strip().lower() for w in favorites if w.strip()})
+    normalized["used_words"] = sorted({w.strip().lower() for w in used_words if w.strip()})
+    normalized["dictionary_url"] = normalize_dictionary_url(
+        data.get("dictionary_url", DEFAULT_DICTIONARY_URL)
+    )
+    return normalized
+
+
+def load_user_data_json(path: Path) -> Dict[str, Any]:
+    return normalize_user_data(json.loads(path.read_text(encoding="utf-8")))
+
+
+def save_user_data_json(path: Path, user_data: Dict[str, Any]) -> None:
+    path.write_text(json.dumps(user_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def validate_units_json(data: Any, *, require_cursed: bool = False) -> int:
+    raw_units = data.get("units") if isinstance(data, dict) else data
+    if not isinstance(raw_units, list):
+        raise ValueError("JSON must contain a list of units.")
+
+    count = 0
+    has_cursed = False
+    for unit in raw_units:
+        if not isinstance(unit, dict):
+            continue
+        word = unit.get("word")
+        if isinstance(word, str):
+            if not word or (word[0].isspace() and not word.strip()):
+                continue
+        elif not str(word or "").strip():
+            continue
+        count += 1
+        if require_cursed and not has_cursed and unit.get("isCursed"):
+            has_cursed = True
+
+    if count == 0:
+        raise ValueError("No word records were found.")
+    if require_cursed and not has_cursed:
+        raise ValueError("No cursed towers were found.")
+    return count
