@@ -53,6 +53,7 @@ DISPLAY_NAMES: Dict[str, str] = {
     "pierce": "Pierce", "armor_shred": "Shred", "splash": "Splash", "chain": "Chain",
     "res:ore": "Resource Ore", "res:crystal": "Resource Crystal", "res:wood": "Resource Wood",
     "harvest_amount": "Harvest Amount", "harvest_speed": "Harvest Speed",
+    "harvest_reduce": "Harvest Interval",
     "harvest_rate": "Harvest Rate", "harvest_types": "Resource Types",
     "multi_harvest": "Multi Harvest", "harvest_aura": "Harvest Aura",
     "base_range": "This tower has base range 1.", "base_health": "This tower has base health 1.",

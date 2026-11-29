@@ -1,6 +1,7 @@
 """NiceGUI web/native UI for Towers of Babble Word Finder."""
 
 import asyncio
+import html
 import json
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -12,6 +13,7 @@ from .config import (
     KIND_META,
     RESOURCE_COLORS,
     RESOURCE_FILTER_OPTIONS,
+    SCRABBLE_POINTS,
     STAT_FILTER_BITS,
     STAT_FILTER_TOOLTIPS,
     STAT_FILTERS,
@@ -37,14 +39,17 @@ from .storage import (
     validate_units_json,
 )
 from .styles import get_custom_css
+from .upgrades import DEFAULT_TIERS
 
 PAGE_SIZE = 200
 SEMANTIC_PAGE_SIZE = 60
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _FILE_SUMMARY_LABELS = {
     "units": "UNITS JSON",
     "cursed": "CURSED WORDS JSON",
     "blacklist": "BLACKLIST TXT",
     "semantic": "SEMANTIC JSON",
+    "upgrades": "UPGRADES JSON",
     "user_data": "USER DATA JSON",
 }
 
@@ -102,6 +107,11 @@ def build_nicegui_app():
             self.hide_used = False
             self.selected_stat_filters: Set[str] = set()
             self.stat_filter_counts: Dict[str, int] = {}
+            self.letter_upgrades: Dict[str, Tuple[str, int]] = {
+                ch.upper(): (bkey, tier) for ch, (bkey, tier, _val) in GLOBAL_DB.active_letter_upgrades.items()
+            }
+            self.active_upgrades_resolved: Dict[str, Tuple[str, int, float]] = dict(GLOBAL_DB.active_letter_upgrades)
+            self.selected_upgrade_letter: Optional[str] = None
 
             # Results, pagination, caches, and background tasks
             self.current_matches: List[UnitRecord] = []
@@ -143,6 +153,8 @@ def build_nicegui_app():
             self.stat_filter_container = self.results_container = None
             self.settings_dialog = self.inp_dictionary_url = None
             self.inp_game_folder = self.lbl_game_folder_status = None
+            self.btn_upgrades = self.upgrades_dialog = None
+            self.upgrades_grid_container = self.upgrades_picker_container = self.upgrades_summary_container = None
             self.settings_file_labels: Dict[str, Any] = {}
             self.settings_upload_boxes: Dict[str, Any] = {}
 
@@ -159,6 +171,10 @@ def build_nicegui_app():
                 "semantic": file_status(
                     bool(GLOBAL_DB.semantic_index and GLOBAL_DB.semantic_index.loaded),
                     GLOBAL_DB.semantic_source_size_bytes,
+                ),
+                "upgrades": file_status(
+                    bool(GLOBAL_DB.upgrade_catalog and GLOBAL_DB.upgrade_catalog.loaded),
+                    GLOBAL_DB.upgrades_source_size_bytes,
                 ),
                 "user_data": file_status(self.user_data_loaded, self.user_data_size_bytes),
             }
@@ -1030,6 +1046,30 @@ def build_nicegui_app():
 
                 header.on("click", toggle)
 
+        def _render_word_title(self, rec: UnitRecord, color: str, size_cls: str) -> None:
+            resolved = self.active_upgrades_resolved
+            if not resolved or not any(ch in resolved for ch in rec.word):
+                ui.label(rec.word_upper).classes(size_cls).style(f"color: {color};")
+                return
+            cat = GLOBAL_DB.upgrade_catalog
+            parts: List[str] = []
+            for ch in rec.word_upper:
+                upg = resolved.get(ch.lower())
+                if upg is None:
+                    parts.append(html.escape(ch))
+                    continue
+                bkey, tier, val = upg
+                tinfo = cat.get_tier_info(tier) if cat else DEFAULT_TIERS.get(tier, DEFAULT_TIERS[1])
+                val_str = cat.format_buff_value(bkey, val) if cat else f"+{fmt_num(val, 2)}"
+                blbl = cat.get_buff_label(bkey) if cat else pretty_name(bkey)
+                tip = html.escape(f"{ch}: {tinfo['name']} {blbl} ({val_str})", quote=True)
+                parts.append(
+                    f'<span class="babble-word-upgraded-ch" '
+                    f'style="background:{tinfo["color"]};border-color:{tinfo["border"]};" '
+                    f'title="{tip}">{html.escape(ch)}</span>'
+                )
+            ui.html(f'<span style="color:{color};">{"".join(parts)}</span>', sanitize=False, tag="span").classes(size_cls)
+
         def _render_combination_box(self, combination: Tuple[UnitRecord, ...]) -> None:
             state = {"open": False, "built": False}
             box = ui.column().classes("w-full babble-combo-box gap-0")
@@ -1043,7 +1083,7 @@ def build_nicegui_app():
                                 ui.label("+").classes("text-sm font-bold").style("color: #777777;")
                             meta = KIND_META["CURSED"] if rec.is_cursed else KIND_META.get(rec.kind, KIND_META["TOWER"])
                             with ui.row().classes("items-center gap-1"):
-                                ui.label(rec.word_upper).classes("text-sm font-bold").style(f"color: {meta['color']};")
+                                self._render_word_title(rec, meta["color"], "text-sm font-bold")
                                 ui.label(f"({meta['display']})").classes("text-xs font-bold").style(f"color: {meta['color']};")
                                 if show_used and rec.word in self.used_words:
                                     ui.icon("check_circle", size="14px").style("color: #2E7D32;").tooltip("Used before")
@@ -1066,8 +1106,8 @@ def build_nicegui_app():
                             kind_cls = "babble-unit-box-cursed" if rec.is_cursed else f"babble-unit-box-{rec.kind.lower()}"
                             with ui.column().classes(f"w-full babble-combo-unit {kind_cls} gap-1.5"):
                                 self._render_unit_header(rec, include_chevron=False)
-                                unit_details = ui.column().classes("w-full gap-1.5 pl-7 pr-2")
-                                self._populate_expanded_details(unit_details, rec)
+                                unit_details = ui.column().classes("w-full gap-1.5 pl-7 pr-0")
+                                self._populate_expanded_details(unit_details, rec, align_under_chevron=False)
                 details_col.set_visibility(is_open)
                 chevron_lbl.set_text("▾" if is_open else "▸")
                 box.classes(add="babble-combo-box-open") if is_open else box.classes(remove="babble-combo-box-open")
@@ -1090,7 +1130,7 @@ def build_nicegui_app():
                             .style(f"color: {'#FF5604' if is_fav else '#666666'}; min-width: 24px; min-height: 24px; font-size: 15px; padding: 0;")
                         )
                         heart_btn.on("click.stop", lambda _e, w=rec.word, hb=heart_btn: self.on_toggle_word_favorite(w, hb))
-                        ui.label(rec.word_upper).classes("text-base font-bold leading-tight").style(f"color: {meta['color']};")
+                        self._render_word_title(rec, meta["color"], "text-base font-bold leading-tight")
                         ui.label(f"({meta['display']})").classes("text-sm font-bold leading-tight").style(f"color: {meta['color']};")
                         if self._has_used_words_data() and rec.word in self.used_words:
                             ui.icon("check_circle", size="16px").style("color: #2E7D32;").tooltip("Used before")
@@ -1155,15 +1195,29 @@ def build_nicegui_app():
 
             box.on("click", toggle_open)
 
-        def _populate_expanded_details(self, container, rec: UnitRecord) -> None:
+        def _populate_expanded_details(self, container, rec: UnitRecord, *, align_under_chevron: bool = True) -> None:
+            diff_pad = "pr-1.5" if align_under_chevron else ""
+
+            def _render_difficulty_badge() -> None:
+                if not rec.difficulty:
+                    return
+                color = DIFFICULTY_COLORS.get(rec.difficulty, "#111111")
+                with ui.row().classes(f"items-baseline gap-1 no-wrap shrink-0 {diff_pad}"):
+                    ui.label("Difficulty:").classes("text-xs").style("color: #595959;")
+                    ui.label(rec.difficulty).classes("text-xs font-bold").style(f"color: {color};")
+
             with container:
                 if rec.kind == "TOWER":
-                    for name, val in rec.specials:
-                        with ui.row().classes("items-baseline gap-1.5"):
-                            ui.label(f"+{fmt_num(val, 2)}").classes("text-sm stat-pos")
-                            ui.label(pretty_name(name)).classes("text-sm").style("color: #000000;")
-                            if name == "crit":
-                                ui.label(f"({format_crit_summary(val)})").classes("text-sm").style("color: #000000;")
+                    if rec.specials or rec.difficulty:
+                        with ui.row().classes("w-full items-start justify-between gap-2 no-wrap"):
+                            with ui.column().classes("gap-0.5 min-w-0"):
+                                for name, val in rec.specials:
+                                    with ui.row().classes("items-baseline gap-1.5"):
+                                        ui.label(f"+{fmt_num(val, 2)}").classes("text-sm stat-pos")
+                                        ui.label(pretty_name(name)).classes("text-sm").style("color: #000000;")
+                                        if name == "crit":
+                                            ui.label(f"({format_crit_summary(val)})").classes("text-sm").style("color: #000000;")
+                            _render_difficulty_badge()
 
                     if rec.is_cursed and rec.curse_effects:
                         ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
@@ -1174,35 +1228,36 @@ def build_nicegui_app():
 
                     ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
                     ui.label("TOWER STATS").classes("babble-field-lbl")
-                    tower_stats: List[Tuple[str, str, str]] = [
+                    self._render_stat_grid([
                         ("Damage", fmt_num(rec.damage, 2), self._cmp_tone(rec.damage, TOWER_DEFAULTS["damage"])),
                         ("DPS", fmt_num(rec.dps, 2), self._cmp_tone(rec.dps, TOWER_DEFAULTS["dps"])),
                         ("Attack Speed", f"{fmt_num(rec.attack_speed, 2)} ({fmt_num(rec.attacks_per_second, 2)}/sec)", self._cmp_tone(rec.attack_speed, TOWER_DEFAULTS["attackSpeed"])),
                         ("Range", fmt_num(rec.range, 2), self._cmp_tone(rec.range, TOWER_DEFAULTS["range"])),
                         ("HP", fmt_num(rec.health, 1), self._cmp_tone(rec.health, TOWER_DEFAULTS["health"])),
                         ("Armor", fmt_num(rec.armor, 2), self._cmp_tone(rec.armor, TOWER_DEFAULTS["armor"])),
-                    ]
-                    if rec.difficulty:
-                        tower_stats.append(("Difficulty", rec.difficulty, f"color:{DIFFICULTY_COLORS.get(rec.difficulty, '#111111')}"))
-                    self._render_stat_grid(tower_stats)
+                    ])
 
                 elif rec.kind == "HARVESTER":
-                    if rec.harvest_resources:
-                        with ui.row().classes("items-center gap-4 flex-wrap pb-1"):
-                            for res in rec.harvest_resources:
-                                letter, fg, rbg = RESOURCE_COLORS.get(res, ("?", "#111111", "#CCCCCC"))
-                                with ui.row().classes("items-center gap-1.5"):
-                                    ui.label(letter).classes("babble-res-dot").style(f"background-color: {rbg}; color: {fg};")
-                                    ui.label(f"Resource {res.title()}").classes("text-sm font-bold").style("color: #111111;")
-                    for name, val in rec.specials:
-                        with ui.row().classes("items-baseline gap-1.5"):
-                            ui.label(f"+{fmt_num(val, 2)}").classes("text-sm stat-pos")
-                            ui.label(pretty_name(name)).classes("text-sm").style("color: #000000;")
+                    if rec.harvest_resources or rec.specials or rec.difficulty:
+                        with ui.row().classes("w-full items-start justify-between gap-2 no-wrap"):
+                            with ui.column().classes("gap-0.5 min-w-0"):
+                                if rec.harvest_resources:
+                                    with ui.row().classes("items-center gap-4 flex-wrap pb-1"):
+                                        for res in rec.harvest_resources:
+                                            letter, fg, rbg = RESOURCE_COLORS.get(res, ("?", "#111111", "#CCCCCC"))
+                                            with ui.row().classes("items-center gap-1.5"):
+                                                ui.label(letter).classes("babble-res-dot").style(f"background-color: {rbg}; color: {fg};")
+                                                ui.label(f"Resource {res.title()}").classes("text-sm font-bold").style("color: #111111;")
+                                for name, val in rec.specials:
+                                    with ui.row().classes("items-baseline gap-1.5"):
+                                        ui.label(f"+{fmt_num(val, 2)}").classes("text-sm stat-pos")
+                                        ui.label(pretty_name(name)).classes("text-sm").style("color: #000000;")
+                            _render_difficulty_badge()
 
                     ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
                     ui.label("HARVESTER STATS").classes("babble-field-lbl")
                     arm_val = rec.armor if rec.armor is not None else 0.0
-                    harv_stats: List[Tuple[str, str, str]] = [
+                    self._render_stat_grid([
                         ("Harvest Amount", fmt_num(rec.harvest_amount, 2), self._cmp_tone(rec.harvest_amount, HARVESTER_DEFAULTS["harvestAmount"])),
                         ("Harvest Speed", f"{fmt_num(rec.harvest_speed, 2)}/s ({fmt_num(rec.harvest_interval, 3)}s)", self._cmp_tone(rec.harvest_speed, 1.0 / 3.2)),
                         ("Harvest Rate", f"{fmt_num(rec.harvest_rate, 2)}/s", self._cmp_tone(rec.harvest_rate, 2.0 / 3.2)),
@@ -1210,10 +1265,7 @@ def build_nicegui_app():
                         ("Resource Types", str(rec.harvest_types or 0), "pos" if (rec.harvest_types or 0) > 1 else "neutral"),
                         ("HP", fmt_num(rec.health, 1), self._cmp_tone(rec.health, HARVESTER_DEFAULTS["health"])),
                         ("Armor", fmt_num(arm_val, 2), "pos" if arm_val > 0.01 else "neutral"),
-                    ]
-                    if rec.difficulty:
-                        harv_stats.append(("Difficulty", rec.difficulty, f"color:{DIFFICULTY_COLORS.get(rec.difficulty, '#111111')}"))
-                    self._render_stat_grid(harv_stats)
+                    ])
 
                 else:  # MOD
                     if not rec.deltas:
@@ -1221,14 +1273,49 @@ def build_nicegui_app():
                     else:
                         for stat, op, val in rec.deltas:
                             with ui.row().classes("items-baseline gap-1.5"):
-                                ui.label(f"×{fmt_num(val, 3)}" if op == "mult" else f"+{fmt_num(val, 2)}").classes("text-sm stat-pos")
+                                val_lbl = (
+                                    f"×{fmt_num(val, 3)}"
+                                    if op == "mult"
+                                    else (f"-{fmt_num(val, 2)}s" if op == "reduce" else f"+{fmt_num(val, 2)}")
+                                )
+                                ui.label(val_lbl).classes("text-sm stat-pos")
                                 ui.label(pretty_name(stat)).classes("text-sm").style("color: #000000;")
                                 if op:
                                     ui.label(f"({'add' if op.lower() == 'grant' else op})").classes("text-xs").style("color: #666666;")
                                 if stat == "crit":
                                     ui.label(f"({format_crit_summary(val)})").classes("text-sm").style("color: #000000;")
 
+                if rec._has_letter_upgrade and self.active_upgrades_resolved:
+                    self._render_word_upgrade_breakdown(rec)
+
                 self._render_semantic_bonuses(rec)
+
+        def _render_word_upgrade_breakdown(self, rec: UnitRecord) -> None:
+            resolved = self.active_upgrades_resolved
+            cat = GLOBAL_DB.upgrade_catalog
+            hits: List[Tuple[str, int, str, int, float]] = []
+            seen: Set[str] = set()
+            for ch in rec.word:
+                if ch in seen or ch not in resolved:
+                    continue
+                seen.add(ch)
+                bkey, tier, val = resolved[ch]
+                cnt = rec.word.count(ch)
+                hits.append((ch.upper(), cnt, bkey, tier, val * cnt))
+            if not hits:
+                return
+            ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
+            ui.label("LETTER UPGRADES APPLIED").classes("babble-field-lbl")
+            with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                for ch_up, cnt, bkey, tier, total_val in hits:
+                    tinfo = cat.get_tier_info(tier) if cat else DEFAULT_TIERS.get(tier, DEFAULT_TIERS[1])
+                    val_str = cat.format_buff_value(bkey, total_val) if cat else f"+{fmt_num(total_val, 2)}"
+                    blbl = cat.get_buff_label(bkey) if cat else pretty_name(bkey)
+                    cnt_txt = f" ×{cnt}" if cnt > 1 else ""
+                    with ui.element("span").classes("babble-upg-summary-chip").style(
+                        f"background:{tinfo['color']}; border-color:{tinfo['border']}; cursor: default;"
+                    ):
+                        ui.label(f"{ch_up}{cnt_txt}: {val_str} {blbl}").classes("text-xs font-bold")
 
         def _render_semantic_bonuses(self, rec: UnitRecord) -> None:
             sem_idx = GLOBAL_DB.semantic_index
@@ -1350,16 +1437,266 @@ def build_nicegui_app():
                 for lbl, val, tone in items:
                     with ui.row().classes("items-baseline gap-1.5 no-wrap"):
                         ui.label(f"{lbl}:").classes("text-xs").style("color: #595959;")
-                        if tone.startswith("color:"):
-                            ui.label(val).classes("text-xs font-bold").style(f"color: {tone[6:]};")
-                        else:
-                            ui.label(val).classes(f"text-xs stat-{tone}")
+                        ui.label(val).classes(f"text-xs stat-{tone}")
 
         @staticmethod
         def _cmp_tone(val: Optional[float], default: float) -> str:
             if val is None:
                 return "neutral"
             return "pos" if val > default + 0.01 else ("neg" if val < default - 0.01 else "neutral")
+
+        # ---- Letter Upgrades Dialog & Logic ----
+        def _sync_upgrades_button(self) -> None:
+            if self.btn_upgrades is None:
+                return
+            count = len(self.active_upgrades_resolved)
+            self.btn_upgrades.set_text(f"UPGRADES ({count})" if count else "UPGRADES")
+
+        def _apply_letter_upgrades(self, *, refresh_search: bool = True) -> None:
+            cat = GLOBAL_DB.upgrade_catalog
+            if cat is None or not cat.loaded:
+                self.active_upgrades_resolved = {}
+                GLOBAL_DB.apply_letter_upgrades({})
+            else:
+                valid_sel: Dict[str, Tuple[str, int]] = {}
+                for ch, (bkey, tier) in self.letter_upgrades.items():
+                    avail = cat.get_available_tiers(ch, bkey)
+                    if not avail:
+                        continue
+                    use_tier = tier if tier in avail else avail[0]
+                    if cat.get_value(ch, bkey, use_tier) is not None:
+                        valid_sel[ch] = (bkey, use_tier)
+                self.letter_upgrades = valid_sel
+                self.active_upgrades_resolved = cat.resolve_active_upgrades(valid_sel)
+                GLOBAL_DB.apply_letter_upgrades(self.active_upgrades_resolved)
+            self._sync_upgrades_button()
+            if refresh_search:
+                self.run_applied_search(reset_pagination=False)
+
+        def _select_upgrade_letter(self, ch: str) -> None:
+            self.selected_upgrade_letter = ch
+            self._refresh_upgrades_dialog()
+
+        def _set_letter_upgrade(self, ch: str, buff_key: str) -> None:
+            cat = GLOBAL_DB.upgrade_catalog
+            if cat is None or not cat.loaded:
+                return
+            avail = cat.get_available_tiers(ch, buff_key)
+            if not avail:
+                return
+            prev = self.letter_upgrades.get(ch)
+            if prev is not None and prev[0] == buff_key and prev[1] in avail:
+                return
+            self.letter_upgrades[ch] = (buff_key, avail[0])
+            self._apply_letter_upgrades(refresh_search=True)
+            self._refresh_upgrades_dialog()
+
+        def _step_letter_tier(self, ch: str, delta: int) -> None:
+            cat = GLOBAL_DB.upgrade_catalog
+            cur = self.letter_upgrades.get(ch)
+            if cat is None or cur is None:
+                return
+            bkey, tier = cur
+            avail = cat.get_available_tiers(ch, bkey)
+            if not avail:
+                return
+            idx = avail.index(tier) if tier in avail else 0
+            nxt = idx + delta
+            if nxt < 0:
+                self.letter_upgrades.pop(ch, None)
+            elif nxt < len(avail):
+                self.letter_upgrades[ch] = (bkey, avail[nxt])
+            else:
+                return
+            self._apply_letter_upgrades(refresh_search=True)
+            self._refresh_upgrades_dialog()
+
+        def _remove_letter_upgrade(self, ch: str) -> None:
+            if ch in self.letter_upgrades:
+                self.letter_upgrades.pop(ch, None)
+                self._apply_letter_upgrades(refresh_search=True)
+                self._refresh_upgrades_dialog()
+
+        def _clear_all_letter_upgrades(self) -> None:
+            if not self.letter_upgrades:
+                return
+            self.letter_upgrades.clear()
+            self._apply_letter_upgrades(refresh_search=True)
+            self._refresh_upgrades_dialog()
+
+        def _open_upgrades_dialog(self) -> None:
+            if self.upgrades_dialog is None:
+                return
+            self._refresh_upgrades_dialog()
+            self.upgrades_dialog.open()
+
+        def _build_upgrades_dialog(self) -> None:
+            self.upgrades_dialog = ui.dialog()
+            with self.upgrades_dialog, ui.card().classes("w-[820px] max-w-full gap-3").style(
+                "background: #F4F4F4; border: 1px solid #B7B7B7;"
+            ):
+                with ui.row().classes("w-full items-center justify-between gap-2"):
+                    with ui.column().classes("gap-0.5"):
+                        ui.label("LETTER UPGRADES").classes("text-sm font-bold").style("color: #222222;")
+                        ui.label(
+                            "Click any letter tile to choose its upgrade. Use + and - to switch between available tiers (Silver, Gold, Diamond)."
+                        ).classes("text-xs").style("color: #595959;")
+                    with ui.row().classes("items-center gap-1.5"):
+                        for tid in (1, 2, 3):
+                            tinfo = DEFAULT_TIERS[tid]
+                            with ui.element("span").classes("babble-upg-summary-chip").style(
+                                f"background:{tinfo['color']}; border-color:{tinfo['border']}; cursor: default; font-size: 10px;"
+                            ):
+                                ui.label(tinfo["name"])
+
+                self.upgrades_grid_container = ui.element("div").classes("w-full")
+                ui.separator().style("background-color: #C4C4C4;")
+                self.upgrades_picker_container = ui.column().classes("w-full gap-2")
+                ui.separator().style("background-color: #C4C4C4;")
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    self.upgrades_summary_container = ui.row().classes("items-center gap-1.5 flex-wrap flex-grow")
+                    with ui.row().classes("items-center gap-2 shrink-0"):
+                        ui.button("CLEAR ALL", on_click=self._clear_all_letter_upgrades).props("unelevated dense").classes("babble-pill px-3 text-xs")
+                        ui.button("CLOSE", on_click=self.upgrades_dialog.close).props("unelevated dense").classes("babble-pill-blue px-4 text-xs")
+
+        def _refresh_upgrades_dialog(self) -> None:
+            if (
+                self.upgrades_grid_container is None
+                or self.upgrades_picker_container is None
+                or self.upgrades_summary_container is None
+            ):
+                return
+            cat = GLOBAL_DB.upgrade_catalog
+            self.upgrades_grid_container.clear()
+            self.upgrades_picker_container.clear()
+            self.upgrades_summary_container.clear()
+
+            if cat is None or not cat.loaded:
+                with self.upgrades_grid_container:
+                    ui.label(
+                        "Upgrade data is not loaded. Link the game folder or load upgrades.json in Options."
+                    ).classes("text-xs font-bold py-4").style("color: #B71C1C;")
+                return
+
+            with self.upgrades_grid_container:
+                with ui.element("div").classes("babble-letter-grid"):
+                    for ch in _ALPHABET:
+                        cur = self.letter_upgrades.get(ch)
+                        pts = (cat.letters.get(ch) or {}).get("scrabble", SCRABBLE_POINTS.get(ch.lower(), 1))
+                        is_selected = self.selected_upgrade_letter == ch
+
+                        with ui.element("div").classes("babble-letter-slot"):
+                            # Top '+' slot
+                            with ui.element("div").classes("babble-tier-slot"):
+                                if cur is not None:
+                                    bkey, tier = cur
+                                    avail = cat.get_available_tiers(ch, bkey)
+                                    idx = avail.index(tier) if tier in avail else 0
+                                    can_up = idx + 1 < len(avail)
+                                    btn_plus = ui.button(
+                                        "+",
+                                        on_click=lambda _e, c=ch: self._step_letter_tier(c, 1),
+                                    ).props("unelevated dense").classes("babble-tier-btn")
+                                    if not can_up:
+                                        btn_plus.props("disable")
+                                        btn_plus.tooltip("Already at max tier for this upgrade")
+                                    else:
+                                        nxt_name = cat.get_tier_info(avail[idx + 1])["name"]
+                                        btn_plus.tooltip(f"Upgrade {ch} to {nxt_name}")
+
+                            # Center Scrabble-style letter tile
+                            tile_cls = "babble-letter-tile" + (" babble-letter-tile-selected" if is_selected else "")
+                            tile_style = ""
+                            tip = f"Click to select an upgrade for {ch}"
+                            if cur is not None:
+                                bkey, tier = cur
+                                tinfo = cat.get_tier_info(tier)
+                                val = cat.get_value(ch, bkey, tier) or 0.0
+                                val_txt = cat.format_buff_value(bkey, val)
+                                blbl = cat.get_buff_label(bkey)
+                                tile_style = f"background: {tinfo['color']}; border-color: {tinfo['border']};"
+                                tip = f"{ch}: {tinfo['name']} {blbl} ({val_txt}) — click to change"
+
+                            tile = ui.element("div").classes(tile_cls).style(tile_style)
+                            tile.on("click", lambda _e, c=ch: self._select_upgrade_letter(c))
+                            tile.tooltip(tip)
+                            with tile:
+                                ui.label(ch).classes("babble-letter-char")
+                                ui.label(str(pts)).classes("babble-letter-pts")
+
+                            # Bottom '-' slot
+                            with ui.element("div").classes("babble-tier-slot"):
+                                if cur is not None:
+                                    bkey, tier = cur
+                                    avail = cat.get_available_tiers(ch, bkey)
+                                    idx = avail.index(tier) if tier in avail else 0
+                                    btn_minus = ui.button(
+                                        "−",
+                                        on_click=lambda _e, c=ch: self._step_letter_tier(c, -1),
+                                    ).props("unelevated dense").classes("babble-tier-btn")
+                                    if idx > 0:
+                                        prev_name = cat.get_tier_info(avail[idx - 1])["name"]
+                                        btn_minus.tooltip(f"Downgrade {ch} to {prev_name}")
+                                    else:
+                                        btn_minus.tooltip(f"Remove upgrade from {ch}")
+
+            with self.upgrades_picker_container:
+                sel_ch = self.selected_upgrade_letter
+                if not sel_ch:
+                    ui.label("Click any letter tile above to select its upgrade type.").classes("text-xs").style("color: #595959;")
+                else:
+                    cur = self.letter_upgrades.get(sel_ch)
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2"):
+                            ui.label(f'SELECT UPGRADE FOR "{sel_ch}"').classes("babble-field-lbl")
+                            if cur is not None:
+                                bkey, tier = cur
+                                tinfo = cat.get_tier_info(tier)
+                                val = cat.get_value(sel_ch, bkey, tier) or 0.0
+                                with ui.element("span").classes("babble-upg-summary-chip").style(
+                                    f"background:{tinfo['color']}; border-color:{tinfo['border']}; cursor: default;"
+                                ):
+                                    ui.label(f"{tinfo['name']} {cat.get_buff_label(bkey)} ({cat.format_buff_value(bkey, val)})")
+                        if cur is not None:
+                            ui.button(
+                                "REMOVE UPGRADE",
+                                on_click=lambda _e, c=sel_ch: self._remove_letter_upgrade(c),
+                            ).props("unelevated dense").classes("babble-pill px-3 text-xs")
+
+                    with ui.element("div").classes("babble-upgrade-grid"):
+                        for bmeta in cat.buff_types:
+                            bkey = bmeta["key"]
+                            blbl = bmeta["label"]
+                            avail = cat.get_available_tiers(sel_ch, bkey)
+                            vals_txt = " / ".join(
+                                cat.format_buff_value(bkey, v)
+                                for t in avail
+                                if (v := cat.get_value(sel_ch, bkey, t)) is not None
+                            )
+                            if len(avail) == 1:
+                                vals_txt = f"{vals_txt} ({cat.get_tier_info(avail[0])['name']} only)"
+                            is_active = cur is not None and cur[0] == bkey
+                            choice_cls = "babble-upgrade-choice" + (" babble-upgrade-choice-active" if is_active else "")
+                            choice = ui.element("div").classes(choice_cls)
+                            choice.on("click", lambda _e, c=sel_ch, bk=bkey: self._set_letter_upgrade(c, bk))
+                            with choice:
+                                ui.label(blbl).classes("text-xs font-bold leading-tight").style("color: #111111;")
+                                ui.label(vals_txt).classes("text-[11px] font-bold leading-tight").style("color: #087007;")
+
+            with self.upgrades_summary_container:
+                if not self.letter_upgrades:
+                    ui.label("No letter upgrades active.").classes("text-xs").style("color: #666666;")
+                else:
+                    for ch in sorted(self.letter_upgrades):
+                        bkey, tier = self.letter_upgrades[ch]
+                        tinfo = cat.get_tier_info(tier)
+                        val = cat.get_value(ch, bkey, tier) or 0.0
+                        chip = ui.element("span").classes("babble-upg-summary-chip").style(
+                            f"background:{tinfo['color']}; border-color:{tinfo['border']};"
+                        )
+                        chip.on("click", lambda _e, c=ch: self._select_upgrade_letter(c))
+                        with chip:
+                            ui.label(f"{ch}: {cat.format_buff_value(bkey, val)} {cat.get_buff_label(bkey)}")
 
         # ---- Settings Dialog & Uploads ----
         def _set_settings_file_status(self, key: str, size_bytes: Optional[int], loaded: bool) -> None:
@@ -1396,6 +1733,11 @@ def build_nicegui_app():
                 "semantic",
                 GLOBAL_DB.semantic_source_size_bytes,
                 bool(GLOBAL_DB.semantic_index and GLOBAL_DB.semantic_index.loaded),
+            )
+            self._set_settings_file_status(
+                "upgrades",
+                GLOBAL_DB.upgrades_source_size_bytes,
+                bool(GLOBAL_DB.upgrade_catalog and GLOBAL_DB.upgrade_catalog.loaded),
             )
             self._sync_game_folder_status()
 
@@ -1441,6 +1783,7 @@ def build_nicegui_app():
                 "cursed": GLOBAL_DB.extra_source_size_bytes,
                 "blacklist": GLOBAL_DB.blacklist_size_bytes,
                 "semantic": GLOBAL_DB.semantic_source_size_bytes,
+                "upgrades": GLOBAL_DB.upgrades_source_size_bytes,
                 "user_data": self.user_data_size_bytes,
             }
             loaders = [
@@ -1448,6 +1791,7 @@ def build_nicegui_app():
                 ("cursed", "CURSED WORDS (JSON / TXT)", r"Extracted automatically when linking the game folder, or upload cursed_words.txt from StreamingAssets or a cursed_words.json file manually. (optional)", ".json,.txt", self._handle_cursed_upload),
                 ("blacklist", "BLACKLIST TXT", r"The file that contains the words the developer has blacklisted and therefore do not exist inside the game. This is found inside the game files in Towers of Babble\TowersOfBabble_Data\StreamingAssets. (optional, but will show invalid words in search result)", ".txt", self._handle_blacklist_upload),
                 ("semantic", "SEMANTIC JSON", "Contains semantic bonus pairings between mods and towers/harvesters. Extracted automatically from resources.assets when linking the game folder, or loaded from game_data/semantic.json offline. (optional)", ".json", self._handle_semantic_upload),
+                ("upgrades", "UPGRADES JSON", "Contains per-letter upgrade types, tiers, and stat bonuses. Extracted automatically from balance.json and Assembly-CSharp.dll when linking the game folder, or loaded from game_data/upgrades.json offline. (optional)", ".json", self._handle_upgrades_upload),
                 ("user_data", "USER DATA JSON", "A file for storing your data. Currently stores favorite words, used words and custom settings (such as your dictionary link). Should be missing if this is the first time you have opened the program, will be made when you favorite/use a word or save settings.", ".json", self._handle_user_data_upload),
             ]
 
@@ -1461,7 +1805,7 @@ def build_nicegui_app():
                         self.lbl_game_folder_status = ui.label("Not linked").classes("babble-file-status text-xs")
                     ui.label(
                         r"Select or paste your Towers of Babble install folder (e.g. C:\Program Files (x86)\Steam\steamapps\common\Towers of Babble). "
-                        "Automatically loads units.json, blacklist.txt, cursed towers, semantic bonuses, and syncs your in-game word dictionary into user_data.json on startup."
+                        "Automatically loads units.json, blacklist.txt, cursed towers, semantic bonuses, letter upgrades, and syncs your in-game word dictionary into user_data.json on startup."
                     ).classes("text-xs leading-relaxed").style("color: #595959;")
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
                         self.inp_game_folder = ui.input(
@@ -1607,6 +1951,8 @@ def build_nicegui_app():
             self._persist_dictionary_url(DEFAULT_DICTIONARY_URL, f"Dictionary link reset to default ({DEFAULT_DICTIONARY_URL})")
 
         def _refresh_after_file_change(self) -> None:
+            if self.letter_upgrades:
+                self._apply_letter_upgrades(refresh_search=False)
             self._refresh_dynamic_dropdowns()
             self.applied_query = self._snapshot_form()
             self._update_pending_indicator()
@@ -1659,6 +2005,13 @@ def build_nicegui_app():
                 return idx.loaded, f"Loaded semantic data ({len(idx.host_words):,} hosts, {len(idx.pairs_by_host):,} curated entries) from {e.name}"
             self._run_upload("semantic", e, "semantic JSON", _load)
 
+        def _handle_upgrades_upload(self, e) -> None:
+            def _load(raw: bytes) -> Tuple[bool, str]:
+                data = json.loads(raw.decode("utf-8"))
+                cat = GLOBAL_DB.load_upgrades_data(data, source_label=e.name, source_size_bytes=len(raw))
+                return cat.loaded, f"Loaded letter upgrades ({len(cat.letters)} letters, {len(cat.buff_types)} upgrade types) from {e.name}"
+            self._run_upload("upgrades", e, "upgrades JSON", _load)
+
         def _handle_user_data_upload(self, e) -> None:
             def _load(raw: bytes) -> Tuple[bool, str]:
                 data = normalize_user_data(json.loads(raw.decode("utf-8")))
@@ -1690,6 +2043,7 @@ def build_nicegui_app():
         def build(self) -> None:
             ui.add_head_html(get_custom_css())
             self._build_settings_dialog()
+            self._build_upgrades_dialog()
 
             with ui.column().classes("w-full babble-shell gap-3"):
                 # Header
@@ -1725,8 +2079,8 @@ def build_nicegui_app():
                             ui.button("FIND WORDS", on_click=self.on_find_words).props("unelevated").classes("babble-pill-blue px-5 h-10")
                             ui.button("RESET", on_click=self.on_reset).props("unelevated").classes("babble-pill babble-pill-blue-border px-4 h-10")
 
-                    # Row 2: Kind, Sort, Order
-                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    # Row 2: Kind, Sort, Order, Upgrades
+                    with ui.row().classes("w-full items-end justify-between gap-2 flex-wrap"):
                         with ui.row().classes("items-center gap-2 flex-wrap"):
                             with ui.column().classes("gap-1"):
                                 ui.label("SHOW").classes("babble-field-lbl")
@@ -1743,6 +2097,10 @@ def build_nicegui_app():
                             with ui.column().classes("gap-1"):
                                 ui.label("ORDER").classes("babble-field-lbl")
                                 self.sel_order = ui.select(options=["Descending", "Ascending"], value="Descending", on_change=self.on_order_change).props("outlined dense options-dense").classes("babble-input w-40")
+
+                        self.btn_upgrades = ui.button("UPGRADES", on_click=self._open_upgrades_dialog).props("unelevated").classes("babble-pill-blue-dark px-4 h-10")
+                        self.btn_upgrades.tooltip("Configure upgraded letters and tiers")
+                        self._sync_upgrades_button()
 
                     # Row 3: Mode & Used/Favorites Toggles
                     with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):

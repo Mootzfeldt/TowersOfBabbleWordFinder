@@ -26,6 +26,7 @@ from .storage import (
     resolve_data_search_roots,
     sync_user_data_used_words,
 )
+from .upgrades import UpgradeCatalog
 
 _BIT_DAMAGE = STAT_FILTER_BITS["damage"]
 _BIT_DPS = STAT_FILTER_BITS["dps"]
@@ -63,6 +64,7 @@ class UnitRecord:
         "harvest_amount", "harvest_interval", "harvest_speed", "harvest_rate",
         "harvest_types", "harvest_range", "harvest_resources",
         "specials", "deltas", "effect_tags", "_preview_stats", "_positive_stat_mask",
+        "_base_snapshot", "_has_letter_upgrade",
     )
 
     def __init__(self, u: Dict[str, Any]):
@@ -256,6 +258,215 @@ class UnitRecord:
         self.effect_tags = frozenset(tags)
         self._preview_stats: Optional[List[Tuple[str, str, str]]] = None
         self._positive_stat_mask = pos_mask
+        self._base_snapshot: Optional[Tuple[Any, ...]] = None
+        self._has_letter_upgrade: bool = False
+
+    def reset_letter_upgrades(self) -> None:
+        """Restore base unit stats if letter upgrades were previously applied."""
+        snap = self._base_snapshot
+        if snap is None:
+            self._has_letter_upgrade = False
+            return
+        (
+            self.damage, self.range, self.attack_speed, self.attacks_per_second, self.dps,
+            self.health, self.armor, self.harvest_amount, self.harvest_interval,
+            self.harvest_speed, self.harvest_rate, self.harvest_range,
+            self.specials, self.deltas, self.effect_tags, self._positive_stat_mask,
+        ) = snap
+        self._preview_stats = None
+        self._has_letter_upgrade = False
+
+    def apply_letter_upgrades(self, active_upgrades: Dict[str, Tuple[str, int, float]]) -> None:
+        """Apply in-game letter upgrade bonuses (including duplicate letters) to this unit's stats."""
+        if self._base_snapshot is None:
+            self._base_snapshot = (
+                self.damage, self.range, self.attack_speed, self.attacks_per_second, self.dps,
+                self.health, self.armor, self.harvest_amount, self.harvest_interval,
+                self.harvest_speed, self.harvest_rate, self.harvest_range,
+                self.specials, self.deltas, self.effect_tags, self._positive_stat_mask,
+            )
+
+        (
+            damage, rng, attack_speed, attacks_per_second, dps,
+            health, armor, harvest_amount, harvest_interval,
+            harvest_speed, harvest_rate, harvest_range,
+            base_specials, base_deltas, base_tags, base_pos_mask,
+        ) = self._base_snapshot
+
+        lb_dmg = lb_rng = lb_arm = lb_hp = lb_spd = lb_hamt = lb_hred = 0.0
+        lb_specials: Dict[str, float] = {}
+        w = self.word
+        for ch, (bkey, _tier, val) in active_upgrades.items():
+            cnt = w.count(ch)
+            if cnt <= 0:
+                continue
+            total = val * cnt
+            if bkey == "damage":
+                lb_dmg += total
+            elif bkey == "range":
+                lb_rng += total
+            elif bkey == "armor":
+                lb_arm += total
+            elif bkey == "hp":
+                lb_hp += total
+            elif bkey == "attack_speed":
+                lb_spd += total
+            elif bkey == "harvest_amount":
+                lb_hamt += total
+            elif bkey == "harvest_reduce":
+                lb_hred += total
+            else:
+                lb_specials[bkey] = lb_specials.get(bkey, 0.0) + total
+
+        tags = set(base_tags)
+        pos_mask = base_pos_mask
+        specials = base_specials
+        deltas = base_deltas
+        filter_bits = STAT_FILTER_BITS
+
+        if self.kind == "TOWER":
+            if lb_dmg:
+                damage = (damage if damage is not None else TOWER_DEFAULTS["damage"]) + lb_dmg
+                if damage > _TOWER_DMG_POS:
+                    tags.add("damage")
+                    pos_mask |= _BIT_DAMAGE
+            if lb_rng:
+                rng = (rng if rng is not None else TOWER_DEFAULTS["range"]) + lb_rng
+                if rng > _TOWER_RNG_POS:
+                    tags.add("range")
+                    pos_mask |= _BIT_RANGE
+            if lb_spd:
+                attack_speed = (attack_speed if attack_speed is not None else TOWER_DEFAULTS["attackSpeed"]) + lb_spd
+                attacks_per_second = ((attack_speed if attack_speed > 0.01 else 0.01) / 2.0) ** 0.78
+                if attack_speed > _TOWER_SPD_POS:
+                    tags.add("attack_speed")
+                    pos_mask |= _BIT_ATTACK_SPEED
+            if lb_hp:
+                health = (health if health is not None else TOWER_DEFAULTS["health"]) + lb_hp
+                if health > _TOWER_HP_POS:
+                    pos_mask |= _BIT_TOUGHNESS
+                    if health > _TOWER_HP_TAG:
+                        tags.add("toughness")
+            if lb_arm:
+                armor = (armor if armor is not None else TOWER_DEFAULTS["armor"]) + lb_arm
+                if armor > _TOWER_ARM_POS:
+                    tags.add("armor")
+                    pos_mask |= _BIT_ARMOR
+            if lb_specials:
+                sp_map: Dict[str, float] = dict(base_specials)
+                for sp_name, sp_val in lb_specials.items():
+                    sp_map[sp_name] = sp_map.get(sp_name, 0.0) + sp_val
+                    tags.add(sp_name)
+                    bit = filter_bits.get(sp_name)
+                    if bit is not None and sp_map[sp_name] > 0.01:
+                        pos_mask |= bit
+                specials = tuple(sp_map.items())
+            if damage is not None and attacks_per_second is not None:
+                crit_stat = 0.0
+                for sp_name, val in specials:
+                    if sp_name == "crit":
+                        crit_stat = val
+                        break
+                dps = damage * attacks_per_second * (1.1 + 0.007 * crit_stat)
+                if dps > _TOWER_DPS_POS:
+                    pos_mask |= _BIT_DPS
+
+        elif self.kind == "HARVESTER":
+            if lb_hp:
+                health = (health if health is not None else HARVESTER_DEFAULTS["health"]) + lb_hp
+                if health > _HARV_HP_POS:
+                    pos_mask |= _BIT_TOUGHNESS
+                    if health > _HARV_HP_TAG:
+                        tags.add("toughness")
+            if lb_arm:
+                armor = (armor if armor is not None else 0.0) + lb_arm
+                if armor > 0.01:
+                    tags.add("armor")
+                    pos_mask |= _BIT_ARMOR
+            if lb_rng:
+                harvest_range = (harvest_range if harvest_range is not None else HARVESTER_DEFAULTS["harvestRange"]) + lb_rng
+                if harvest_range > _HARV_RNG_POS:
+                    tags.add("range")
+                    pos_mask |= _BIT_RANGE
+            if lb_hamt:
+                harvest_amount = (harvest_amount if harvest_amount is not None else HARVESTER_DEFAULTS["harvestAmount"]) + lb_hamt
+                if harvest_amount > _HARV_AMT_POS:
+                    tags.add("harvest_amount")
+                    pos_mask |= _BIT_HARVEST_AMOUNT
+            if lb_hred:
+                base_int = harvest_interval if harvest_interval is not None else HARVESTER_DEFAULTS["harvestInterval"]
+                harvest_interval = max(0.3, base_int - lb_hred)
+                harvest_speed = 1.0 / harvest_interval
+                if harvest_speed > _HARV_SPD_POS:
+                    pos_mask |= _BIT_HARVEST_SPEED
+                if harvest_interval < _HARV_INT_TAG:
+                    tags.add("harvest_speed")
+            if (lb_hamt or lb_hred) and harvest_amount is not None and harvest_interval is not None and harvest_interval > 0:
+                harvest_rate = harvest_amount / harvest_interval
+            if lb_specials:
+                sp_map = dict(base_specials)
+                for sp_name, sp_val in lb_specials.items():
+                    sp_map[sp_name] = sp_map.get(sp_name, 0.0) + sp_val
+                    tags.add(sp_name)
+                    bit = filter_bits.get(sp_name)
+                    if bit is not None and sp_map[sp_name] > 0.01:
+                        pos_mask |= bit
+                specials = tuple(sp_map.items())
+
+        else:  # MOD
+            add_entries: List[Tuple[str, str, float]] = []
+            if lb_dmg:
+                add_entries.append(("damage", "add", lb_dmg))
+            if lb_rng:
+                add_entries.append(("range", "add", lb_rng))
+            if lb_arm:
+                add_entries.append(("armor", "add", lb_arm))
+            if lb_hp:
+                add_entries.append(("toughness", "add", lb_hp))
+            if lb_spd:
+                add_entries.append(("attack_speed", "add", lb_spd))
+            if lb_hamt:
+                add_entries.append(("harvest_amount", "add", lb_hamt))
+            if lb_hred:
+                add_entries.append(("harvest_reduce", "reduce", lb_hred))
+            for sp_name, sp_val in lb_specials.items():
+                add_entries.append((sp_name, "add", sp_val))
+
+            if add_entries:
+                merged: List[List[Any]] = [[s, o, v] for s, o, v in base_deltas]
+                for stat, op, val in add_entries:
+                    found = False
+                    for row in merged:
+                        if row[0] == stat and row[1].lower() in ("add", "grant", "reduce") and (row[1].lower() == "reduce") == (op == "reduce"):
+                            row[2] += val
+                            found = True
+                            break
+                    if not found:
+                        merged.append([stat, op, val])
+                    tags.add(stat)
+                    bit = filter_bits.get("harvest_speed" if stat == "harvest_reduce" else stat)
+                    if bit is not None and val > 0.01:
+                        pos_mask |= bit
+                deltas = tuple((str(r[0]), str(r[1]), float(r[2])) for r in merged)
+
+        self.damage = damage
+        self.range = rng
+        self.attack_speed = attack_speed
+        self.attacks_per_second = attacks_per_second
+        self.dps = dps
+        self.health = health
+        self.armor = armor
+        self.harvest_amount = harvest_amount
+        self.harvest_interval = harvest_interval
+        self.harvest_speed = harvest_speed
+        self.harvest_rate = harvest_rate
+        self.harvest_range = harvest_range
+        self.specials = specials
+        self.deltas = deltas
+        self.effect_tags = frozenset(tags)
+        self._positive_stat_mask = pos_mask
+        self._preview_stats = None
+        self._has_letter_upgrade = True
 
     def _special_val(self, name: str) -> Optional[float]:
         return next((val for sp_name, val in self.specials if sp_name == name), None)
@@ -298,7 +509,7 @@ class UnitRecord:
         if base_change is not None:
             return base_change if base_change > 0.01 else None
         for stat, op, value in self.deltas:
-            if stat == stat_key:
+            if stat == stat_key or (stat_key == "harvest_speed" and stat == "harvest_reduce"):
                 change = value - 1.0 if op.lower() == "mult" else value
                 return change if change > 0.01 else None
         sp = self._special_val(stat_key)
@@ -325,7 +536,10 @@ class UnitRecord:
         if stat_key == "harvest_amount":
             return self.harvest_amount if self.harvest_amount is not None else self._delta_val("harvest_amount")
         if stat_key == "harvest_speed":
-            return self.harvest_speed if self.harvest_speed is not None else self._delta_val("harvest_speed")
+            if self.harvest_speed is not None:
+                return self.harvest_speed
+            d_spd = self._delta_val("harvest_speed")
+            return d_spd if d_spd is not None else self._delta_val("harvest_reduce")
         if stat_key == "harvest_rate":
             return self.harvest_rate
         if stat_key == "harvest_types":
@@ -382,6 +596,8 @@ class UnitRecord:
                 base = 1.0 / 3.2
                 tone = "pos" if val > base + 0.01 else ("neg" if val < base - 0.01 else "neutral")
                 return (f"{fmt_num(val, 2)}/s", "Harvest Speed", tone)
+            if self._delta_val("harvest_speed") is None and self._delta_val("harvest_reduce") is not None:
+                return (f"-{fmt_num(val, 2)}s", "Harvest Interval", "pos")
             return (f"+{fmt_num(val, 2)}", "Harvest Speed", "pos")
         if stat_key == "harvest_rate":
             base = 2.0 / 3.2
@@ -437,7 +653,11 @@ class UnitRecord:
         if not self.deltas:
             return [("—", "No effects", "neutral")]
         return [
-            (f"×{fmt_num(val, 3)}" if op == "mult" else f"+{fmt_num(val, 2)}", pretty_name(stat), "pos")
+            (
+                f"×{fmt_num(val, 3)}" if op == "mult" else (f"-{fmt_num(val, 2)}s" if op == "reduce" else f"+{fmt_num(val, 2)}"),
+                pretty_name(stat),
+                "pos",
+            )
             for stat, op, val in self.deltas[:3]
         ]
 
@@ -464,6 +684,10 @@ class UnitDatabase:
         self.semantic_index: Optional[SemanticIndex] = None
         self.semantic_source_path: str = ""
         self.semantic_source_size_bytes: Optional[int] = None
+        self.upgrade_catalog: Optional[UpgradeCatalog] = None
+        self.upgrades_source_path: str = ""
+        self.upgrades_source_size_bytes: Optional[int] = None
+        self.active_letter_upgrades: Dict[str, Tuple[str, int, float]] = {}
         self.linked_game_folder: str = ""
         self.last_synced_dictionary_words: Optional[Set[str]] = None
         self.max_len: int = 15
@@ -540,6 +764,42 @@ class UnitDatabase:
         self.semantic_source_size_bytes = source_size_bytes
         return idx
 
+    def load_upgrades_data(
+        self,
+        data: Any,
+        source_label: str = "",
+        source_size_bytes: Optional[int] = None,
+    ) -> UpgradeCatalog:
+        cat = UpgradeCatalog.from_json_dict(
+            data,
+            source_path=source_label,
+            source_size_bytes=source_size_bytes,
+        )
+        self.upgrade_catalog = cat
+        self.upgrades_source_path = source_label
+        self.upgrades_source_size_bytes = source_size_bytes
+        return cat
+
+    def apply_letter_upgrades(self, active_upgrades: Dict[str, Tuple[str, int, float]]) -> None:
+        """Apply active letter upgrades to all matching unit records and bump revision."""
+        clean = {
+            ch.lower(): (str(bkey), int(tier), float(val))
+            for ch, (bkey, tier, val) in active_upgrades.items()
+            if ch and "a" <= ch.lower() <= "z" and val > 0
+        }
+        self.active_letter_upgrades = clean
+        upg_mask = 0
+        for ch in clean:
+            upg_mask |= 1 << (ord(ch) - 97)
+
+        for rec in self.units:
+            if upg_mask and (rec.mask & upg_mask):
+                rec.apply_letter_upgrades(clean)
+            elif rec._has_letter_upgrade:
+                rec.reset_letter_upgrades()
+
+        self.revision += 1
+
     def get_semantic_bonuses(self, rec: UnitRecord) -> Tuple[List[Tuple[str, int]], bool]:
         """Return ([(partner_word, bonus_pct), ...], ready) for a unit record."""
         idx = self.semantic_index
@@ -550,7 +810,7 @@ class UnitDatabase:
         return idx.get_bonuses_for_host(rec.word, self.blacklisted_words), True
 
     def load_from_game_folder(self, raw_path: str) -> str:
-        """Extract and load units, blacklist, cursed towers, semantic bonuses, and player dictionary."""
+        """Extract and load units, blacklist, cursed towers, semantic bonuses, upgrades, and player dictionary."""
         extracted = extract_game_files(raw_path)
         self.linked_game_folder = str(extracted["game_root"])
 
@@ -595,6 +855,16 @@ class UnitDatabase:
             self.semantic_index = None
             self.semantic_source_path = ""
             self.semantic_source_size_bytes = None
+
+        upg = extracted.get("upgrade_catalog")
+        if upg is not None and upg.loaded:
+            self.upgrade_catalog = upg
+            self.upgrades_source_path = upg.source_path
+            self.upgrades_source_size_bytes = upg.source_size_bytes
+        else:
+            self.upgrade_catalog = None
+            self.upgrades_source_path = ""
+            self.upgrades_source_size_bytes = None
 
         dict_words = extracted.get("dictionary_words")
         self.last_synced_dictionary_words = dict_words
@@ -642,6 +912,16 @@ class UnitDatabase:
 
         self.units = records
         self.by_word = by_word
+        if self.active_letter_upgrades:
+            upg_mask = 0
+            for ch in self.active_letter_upgrades:
+                upg_mask |= 1 << (ord(ch) - 97)
+            for rec in records:
+                if rec.mask & upg_mask:
+                    rec.apply_letter_upgrades(self.active_letter_upgrades)
+                    tags_update(rec.effect_tags)
+                elif rec._has_letter_upgrade:
+                    rec.reset_letter_upgrades()
         self.available_tags = tags
         self.max_len = max_len
         self.revision += 1
@@ -775,7 +1055,11 @@ class UnitDatabase:
             "armor": lambda r: r.armor if (r.armor is not None and (r.armor > 0 or r.kind == "TOWER")) else r._delta_val("armor"),
             "range": lambda r: r.range if r.range is not None else (r.harvest_range if r.harvest_range is not None else r._delta_val("range")),
             "harvest_amount": lambda r: r.harvest_amount if r.harvest_amount is not None else r._delta_val("harvest_amount"),
-            "harvest_speed": lambda r: r.harvest_speed if r.harvest_speed is not None else r._delta_val("harvest_speed"),
+            "harvest_speed": lambda r: (
+                r.harvest_speed
+                if r.harvest_speed is not None
+                else (d if (d := r._delta_val("harvest_speed")) is not None else r._delta_val("harvest_reduce"))
+            ),
             "harvest_rate": lambda r: r.harvest_rate,
             "harvest_types": lambda r: float(r.harvest_types) if r.harvest_types is not None else None,
         }
@@ -818,6 +1102,9 @@ def autoload_database(*, use_linked_game_folder: bool = True) -> Optional[str]:
         GLOBAL_DB.semantic_index = None
         GLOBAL_DB.semantic_source_path = ""
         GLOBAL_DB.semantic_source_size_bytes = None
+        GLOBAL_DB.upgrade_catalog = None
+        GLOBAL_DB.upgrades_source_path = ""
+        GLOBAL_DB.upgrades_source_size_bytes = None
         GLOBAL_DB.blacklist_path = resolve_blacklist_path()
         GLOBAL_DB._blacklist_checked = False
         GLOBAL_DB.blacklisted_words = set()
@@ -870,6 +1157,18 @@ def autoload_database(*, use_linked_game_folder: bool = True) -> Optional[str]:
                 raw_bytes = path.read_bytes()
                 data = json.loads(raw_bytes)
                 GLOBAL_DB.load_semantic_data(data, source_label=str(path), source_size_bytes=len(raw_bytes))
+                loaded_paths.append(str(path))
+                break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                print(f"Could not load {path.name}: {exc}")
+
+        for path in (r / "upgrades.json" for r in roots):
+            if not path.is_file():
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+                data = json.loads(raw_bytes)
+                GLOBAL_DB.load_upgrades_data(data, source_label=str(path), source_size_bytes=len(raw_bytes))
                 loaded_paths.append(str(path))
                 break
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:

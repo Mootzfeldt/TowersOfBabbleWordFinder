@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .config import SCRABBLE_POINTS
 from .semantic import SemanticIndex
 from .storage import resolve_data_search_roots
+from .upgrades import UpgradeCatalog
 
 # Fallback defaults matching SticksAndStones.Data.CursedWords if Assembly-CSharp.dll is unavailable.
 _DEFAULT_CURSE_CONSTANTS: Dict[str, Any] = {
@@ -463,6 +464,22 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
 
     dictionary_words = read_game_dictionary_words(game_data_dir)
 
+    balance_path = streaming / "balance.json"
+    gc_consts = (
+        read_dotnet_constants(dll_file, {"SticksAndStones.Game.GameController"}).get("SticksAndStones.Game.GameController")
+        if dll_file is not None
+        else None
+    )
+    upgrade_catalog: Optional[UpgradeCatalog] = None
+    if balance_path.is_file() or gc_consts:
+        try:
+            upgrade_catalog = UpgradeCatalog.from_game_files(
+                balance_path if balance_path.is_file() else None,
+                gc_constants=gc_consts,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            print(f"Could not extract letter upgrades from {balance_path}: {exc}")
+
     return {
         "game_root": game_root,
         "game_data_dir": game_data_dir,
@@ -476,5 +493,6 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
         "cursed_path": cursed_path if cursed_data is not None else None,
         "cursed_size": cursed_size,
         "semantic_index": semantic_index,
+        "upgrade_catalog": upgrade_catalog,
         "dictionary_words": dictionary_words,
     }
