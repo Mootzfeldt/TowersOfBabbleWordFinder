@@ -12,8 +12,13 @@ This is a word finder inspired by similar programs for Scrabble, but specificall
 ## Compiling
 In releases you will find a zip file containing an exe, but if you would like to compile it yourself you are welcome to do so. I compiled it using PyInstaller with the following command:
 ```
-py -m PyInstaller --onefile --windowed --icon=icon.ico TowersOfBabbleWordFinder.py
+py -m PyInstaller --onedir --windowed --clean --noconfirm --noupx --icon=icon.ico --add-data "outfit_font.ttf;." TowersOfBabbleWordFinder.py
 ```
+If you do not have the dependicies you will need to install a few libraries, here is a command:
+```
+py -m pip install nicegui pywebview numpy pyinstaller
+```
+After building it you would need to move the folder `game_data` into the newly created folder inside `\dist\TowersOfBabbleWordFinder`
 
 ## Open Source
 This is my first time publishing a repository publically and I am still in the process of learning. If you see anything wrong you are welcome to suggest/edit. I want this to be open source and I am very open to new features and bug fixes. The only thing is that I want it to match my design goals for the program, which are:
