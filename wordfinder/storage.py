@@ -4,15 +4,28 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Set
+from typing import Any, Dict, List, Set
 
 from .config import DEFAULT_DICTIONARY_URL, normalize_dictionary_url
+
+DATA_DIR_NAME = "game_data"
 
 
 def resolve_app_directory() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def resolve_data_directory() -> Path:
+    return resolve_app_directory() / DATA_DIR_NAME
+
+
+def resolve_data_search_roots() -> List[Path]:
+    """Search `<app_dir>/game_data` and `<cwd>/game_data` first, falling back to app root and cwd."""
+    app_dir = resolve_app_directory()
+    cwd = Path.cwd()
+    return list(dict.fromkeys((app_dir / DATA_DIR_NAME, cwd / DATA_DIR_NAME, app_dir, cwd)))
 
 
 def resolve_user_data_path() -> Path:
@@ -26,7 +39,11 @@ def resolve_legacy_favorites_path() -> Path:
 
 
 def resolve_blacklist_path() -> Path:
-    return resolve_app_directory() / "blacklist.txt"
+    for root in resolve_data_search_roots():
+        candidate = root / "blacklist.txt"
+        if candidate.is_file():
+            return candidate
+    return resolve_data_directory() / "blacklist.txt"
 
 
 def parse_word_list(contents: str) -> Set[str]:

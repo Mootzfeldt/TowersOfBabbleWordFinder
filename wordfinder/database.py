@@ -16,7 +16,7 @@ from .config import (
     normalize_kind,
     pretty_name,
 )
-from .storage import parse_word_list, resolve_app_directory, resolve_blacklist_path
+from .storage import parse_word_list, resolve_blacklist_path, resolve_data_search_roots
 
 _BIT_DAMAGE = STAT_FILTER_BITS["damage"]
 _BIT_DPS = STAT_FILTER_BITS["dps"]
@@ -713,7 +713,7 @@ def is_autoload_started() -> bool:
 def autoload_database() -> Optional[str]:
     try:
         GLOBAL_DB.ensure_blacklist_loaded()
-        roots = list(dict.fromkeys((resolve_app_directory(), Path.cwd())))
+        roots = resolve_data_search_roots()
         loaded_paths: List[str] = []
 
         for path in (r / n for r in roots for n in ("units.json", "units_2.json")):
