@@ -34,3 +34,5 @@ wordfinder/__pycache__/solver.cpython-315.pyc
 wordfinder/__pycache__/storage.cpython-315.pyc
 wordfinder/__pycache__/styles.cpython-315.pyc
 wordfinder/__pycache__/ui_app.cpython-315.pyc
+wordfinder/__pycache__/game_extractor.cpython-315.pyc
+wordfinder/__pycache__/semantic.cpython-315.pyc

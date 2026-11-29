@@ -94,6 +94,47 @@ def save_user_data_json(path: Path, user_data: Dict[str, Any]) -> None:
     path.write_text(json.dumps(user_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def sync_user_data_used_words(
+    dictionary_words: Set[str],
+    *,
+    game_folder: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Replace `used_words` in `user_data.json` with the exact words from the game's dictionary,
+    preserving favorites, dictionary_url, and game_folder.
+    """
+    path = resolve_user_data_path()
+    if path.is_file():
+        try:
+            user_data = load_user_data_json(path)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            user_data = {
+                "version": 1,
+                "favorites": [],
+                "used_words": [],
+                "dictionary_url": DEFAULT_DICTIONARY_URL,
+                "game_folder": "",
+            }
+    else:
+        user_data = {
+            "version": 1,
+            "favorites": [],
+            "used_words": [],
+            "dictionary_url": DEFAULT_DICTIONARY_URL,
+            "game_folder": "",
+        }
+
+    user_data["used_words"] = sorted({w.strip().lower() for w in dictionary_words if w.strip()})
+    if game_folder is not None:
+        user_data["game_folder"] = game_folder
+    try:
+        save_user_data_json(path, user_data)
+        return user_data
+    except OSError as exc:
+        print(f"Could not sync used words to {path.name}: {exc}")
+        return None
+
+
 def validate_units_json(data: Any, *, require_cursed: bool = False) -> int:
     raw_units = data.get("units") if isinstance(data, dict) else data
     if not isinstance(raw_units, list):

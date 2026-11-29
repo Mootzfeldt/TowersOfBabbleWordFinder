@@ -51,6 +51,9 @@ _CUSTOM_CSS_BODY = """
   .stat-neg { color: #B83227; font-weight: 700; }
   .stat-neutral { color: #111111; font-weight: 700; }
   .babble-res-dot { width: 18px; height: 18px; border-radius: 9999px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; }
+  .babble-sem-list { max-height: 168px; overflow-y: auto; background: #ECECEC; border: 1px solid #C8C8C8; border-radius: 6px; padding: 6px 8px; }
+  .babble-sem-chip { display: inline-flex; align-items: center; gap: 4px; background: #F8F8F8; border: 1px solid #C6C6C6; border-radius: 9999px; padding: 1px 8px; font-size: 11px; font-weight: 700; line-height: 1.45; white-space: nowrap; }
+  .babble-sem-pct { font-size: 10px; font-weight: 700; color: #5E35B1; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: #D2D2D2; border-radius: 5px; }
   ::-webkit-scrollbar-thumb { background: #9A9A9A; border-radius: 5px; }

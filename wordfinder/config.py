@@ -35,16 +35,12 @@ HARVESTER_DEFAULTS: Dict[str, float] = {
     "harvestRange": 3.0,
 }
 
-EFFECT_RESOURCE_ORDER: List[str] = [
-    "damage", "dmg_buff_aura", "attack_speed", "firerate_buff_aura",
-    "toughness", "heal_aura", "armor", "armor_buff_aura", "crit", "range",
-    "burn", "burn_aura", "poison", "curse", "slow", "slow_aura",
-    "knockback", "stun", "multishot", "pierce", "armor_shred", "splash", "chain",
-    "res:ore", "res:crystal", "res:wood",
-    "harvest_amount", "harvest_speed", "multi_harvest", "harvest_aura",
-    "base_range", "base_health", "no_healing", "one_mod_slot",
-    "no_nearby_buildings", "no_nearby_resources",
-]
+RESOURCE_FILTER_OPTIONS: Dict[str, str] = {
+    "": "No filter",
+    "res:ore": "Ore",
+    "res:wood": "Wood",
+    "res:crystal": "Crystal",
+}
 
 DISPLAY_NAMES: Dict[str, str] = {
     "curse": "Curse", "damage": "Damage", "dps": "DPS",
@@ -113,6 +109,52 @@ KIND_LOOKUP: Dict[str, str] = {
 }
 
 DEFAULT_DICTIONARY_URL = "https://onelook.com/?w="
+
+WORD_VALUE_LENGTH_WEIGHT = 1.5
+
+SCRABBLE_POINTS: Dict[str, int] = {
+    "a": 1, "b": 3, "c": 3, "d": 2, "e": 1, "f": 4, "g": 2, "h": 4, "i": 1,
+    "j": 8, "k": 5, "l": 1, "m": 3, "n": 1, "o": 1, "p": 3, "q": 10, "r": 1,
+    "s": 1, "t": 1, "u": 1, "v": 4, "w": 4, "x": 8, "y": 4, "z": 10,
+}
+
+# Exact thresholds from SticksAndStones.Meta.LevelMods.DifficultyOf & PlayerRank.TierName
+DIFFICULTY_THRESHOLDS: Tuple[Tuple[float, str], ...] = (
+    (13.0, "Normal"),
+    (17.0, "Intermediate"),
+    (21.0, "Advanced"),
+    (26.0, "Hard"),
+    (31.0, "Very Hard"),
+    (36.0, "Nightmare"),
+    (42.0, "Abyssal"),
+)
+DIFFICULTY_TOP_TIER = "Void"
+
+DIFFICULTY_COLORS: Dict[str, str] = {
+    "Normal": "#2E7D32",
+    "Intermediate": "#1565C0",
+    "Advanced": "#00838F",
+    "Hard": "#E65100",
+    "Very Hard": "#C62828",
+    "Nightmare": "#8E24AA",
+    "Abyssal": "#4A148C",
+    "Void": "#1A1A1A",
+}
+
+
+def compute_word_value(scrabble: int, length: int) -> float:
+    """Exact in-game Word Value formula: Scrabble(word) + 1.5 * len(word)."""
+    return float(scrabble) + WORD_VALUE_LENGTH_WEIGHT * float(length)
+
+
+def compute_word_difficulty(word_value: float, kind: str, length: int, is_cursed: bool) -> Optional[str]:
+    """Return the in-game difficulty tier for eligible towers/harvesters, else None."""
+    if is_cursed or length < 3 or kind not in ("TOWER", "HARVESTER"):
+        return None
+    for cutoff, label in DIFFICULTY_THRESHOLDS:
+        if word_value < cutoff:
+            return label
+    return DIFFICULTY_TOP_TIER
 
 
 def lighten_stat_filter_color(color: str, amount: float = 0.82) -> str:

@@ -1,16 +1,15 @@
-"""Direct extraction of units, blacklist, and cursed tower stats from Towers of Babble game files."""
+"""Direct extraction of units, blacklist, cursed towers, semantic bonuses, and player dictionary from game files."""
 
 import json
+import os
 import re
 import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-_SCRABBLE_POINTS: Dict[str, int] = {
-    "a": 1, "b": 3, "c": 3, "d": 2, "e": 1, "f": 4, "g": 2, "h": 4, "i": 1,
-    "j": 8, "k": 5, "l": 1, "m": 3, "n": 1, "o": 1, "p": 3, "q": 10, "r": 1,
-    "s": 1, "t": 1, "u": 1, "v": 4, "w": 4, "x": 8, "y": 4, "z": 10,
-}
+from .config import SCRABBLE_POINTS
+from .semantic import SemanticIndex
+from .storage import resolve_data_search_roots
 
 # Fallback defaults matching SticksAndStones.Data.CursedWords if Assembly-CSharp.dll is unavailable.
 _DEFAULT_CURSE_CONSTANTS: Dict[str, Any] = {
@@ -270,7 +269,7 @@ def build_cursed_units_from_text(
     bonus_scale = float(consts["CurseBonusScale"])
 
     def scrabble_sum(w: str) -> int:
-        return sum(_SCRABBLE_POINTS.get(ch, 0) for ch in w)
+        return sum(SCRABBLE_POINTS.get(ch, 0) for ch in w)
 
     def budget_of(w: str) -> float:
         return coef * scrabble_sum(w) * (max(1, len(w)) ** length_exp)
@@ -312,8 +311,88 @@ def build_cursed_units_from_text(
     return {"units": units}
 
 
+def resolve_game_save_dirs(game_data_dir: Optional[Path] = None) -> List[Path]:
+    """Return candidate Unity persistentDataPath directories for Towers of Babble."""
+    company = "EHG"
+    product = "TowersOfBabble"
+    if game_data_dir is not None:
+        app_info = game_data_dir / "app.info"
+        if app_info.is_file():
+            try:
+                lines = [ln.strip() for ln in app_info.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    company, product = lines[0], lines[1]
+            except OSError:
+                pass
+
+    candidates: List[Path] = []
+    if os.name == "nt":
+        local_low = Path.home() / "AppData" / "LocalLow"
+        candidates.append(local_low / company / product)
+        # Legacy pre-rename save folder checked by SticksAndStones.Meta.SaveFile.ImportOldInstallFiles
+        candidates.append(local_low / "DefaultCompany" / "sticks-and-stones-unity")
+    elif os.uname().sysname == "Darwin":  # pragma: no cover
+        base = Path.home() / "Library" / "Application Support"
+        candidates.append(base / company / product)
+        candidates.append(base / "DefaultCompany" / "sticks-and-stones-unity")
+    else:  # pragma: no cover
+        base = Path.home() / ".config" / "unity3d"
+        candidates.append(base / company / product)
+        candidates.append(base / "DefaultCompany" / "sticks-and-stones-unity")
+    return list(dict.fromkeys(candidates))
+
+
+def read_game_dictionary_words(game_data_dir: Optional[Path] = None) -> Optional[Set[str]]:
+    """
+    Read the player's in-game discovered word dictionary (`known_words.txt` + `save.json`'s `sns_unlocked_v1`).
+    Returns `None` if no save files are found or readable, otherwise the exact set of lowercase words.
+    """
+    for save_dir in resolve_game_save_dirs(game_data_dir):
+        known_path = save_dir / "known_words.txt"
+        save_path = save_dir / "save.json"
+        try:
+            has_known = known_path.is_file()
+            has_save = save_path.is_file()
+        except OSError:
+            continue
+        if not has_known and not has_save:
+            continue
+
+        words: Set[str] = set()
+        readable = False
+        if has_known:
+            try:
+                for line in known_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    w = line.strip().lower()
+                    if w:
+                        words.add(w)
+                readable = True
+            except OSError:
+                pass
+        if has_save:
+            try:
+                blob = json.loads(save_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(blob, dict):
+                    keys = blob.get("keys")
+                    values = blob.get("values")
+                    if isinstance(keys, list) and isinstance(values, list):
+                        for k, v in zip(keys, values):
+                            if k == "sns_unlocked_v1" and isinstance(v, str):
+                                for part in v.split(","):
+                                    w = part.strip().lower()
+                                    if w:
+                                        words.add(w)
+                                break
+                    readable = True
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+        if readable:
+            return words
+    return None
+
+
 def extract_game_files(raw_path: str) -> Dict[str, Any]:
-    """Load `units.json`, `blacklist.txt`, and extracted cursed towers from a Towers of Babble folder."""
+    """Load `units.json`, `blacklist.txt`, cursed towers, semantic bonuses, and player dictionary from a game folder."""
     resolved = resolve_game_data_dir(raw_path)
     if resolved is None:
         raise ValueError(
@@ -338,6 +417,8 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
         blacklist_text = bl_bytes.decode("utf-8")
         blacklist_size = len(bl_bytes)
 
+    dll_file = managed_dll if managed_dll.is_file() else None
+
     cursed_path = streaming / "cursed_words.txt"
     cursed_data: Optional[Dict[str, List[Dict[str, Any]]]] = None
     cursed_size: Optional[int] = None
@@ -345,12 +426,46 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
         cw_bytes = cursed_path.read_bytes()
         cursed_data = build_cursed_units_from_text(
             cw_bytes.decode("utf-8"),
-            assembly_dll_path=managed_dll if managed_dll.is_file() else None,
+            assembly_dll_path=dll_file,
         )
         cursed_size = len(cw_bytes)
 
+    semantic_index: Optional[SemanticIndex] = None
+    resources_assets = game_data_dir / "resources.assets"
+    if resources_assets.is_file():
+        raw_kinds: Dict[str, str] = {}
+        for u in raw_units:
+            if isinstance(u, dict) and isinstance(u.get("word"), str):
+                w = u["word"].strip().lower()
+                if w:
+                    raw_kinds[w] = str(u.get("kind", "TOWER")).upper()
+        if cursed_data:
+            for u in cursed_data.get("units", []):
+                w = str(u.get("word", "")).strip().lower()
+                if w:
+                    raw_kinds[w] = "TOWER"
+
+        sem_consts = (
+            read_dotnet_constants(dll_file, {"SticksAndStones.Sim.SemanticBuffs"}).get("SticksAndStones.Sim.SemanticBuffs")
+            if dll_file is not None
+            else None
+        )
+        cached_paths = [root / "semantic.json" for root in resolve_data_search_roots()]
+        try:
+            semantic_index = SemanticIndex.from_game_assets(
+                resources_assets,
+                raw_kinds,
+                constants=sem_consts,
+                cached_semantic_json_paths=cached_paths,
+            )
+        except (OSError, ValueError, struct.error) as exc:
+            print(f"Could not extract semantic data from {resources_assets}: {exc}")
+
+    dictionary_words = read_game_dictionary_words(game_data_dir)
+
     return {
         "game_root": game_root,
+        "game_data_dir": game_data_dir,
         "units_data": units_data,
         "units_path": units_path,
         "units_size": len(units_bytes),
@@ -360,4 +475,6 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
         "cursed_data": cursed_data,
         "cursed_path": cursed_path if cursed_data is not None else None,
         "cursed_size": cursed_size,
+        "semantic_index": semantic_index,
+        "dictionary_words": dictionary_words,
     }

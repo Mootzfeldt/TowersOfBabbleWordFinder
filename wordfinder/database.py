@@ -6,16 +6,26 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import (
     CHAR_BITS,
-    EFFECT_RESOURCE_ORDER,
     HARVESTER_DEFAULTS,
     KIND_LOOKUP,
+    SCRABBLE_POINTS,
     STAT_FILTER_BITS,
     TOWER_DEFAULTS,
+    compute_word_difficulty,
+    compute_word_value,
     fmt_num,
     normalize_kind,
     pretty_name,
 )
-from .storage import parse_word_list, resolve_blacklist_path, resolve_data_search_roots
+from .game_extractor import extract_game_files
+from .semantic import SemanticIndex
+from .storage import (
+    parse_word_list,
+    read_saved_game_folder,
+    resolve_blacklist_path,
+    resolve_data_search_roots,
+    sync_user_data_used_words,
+)
 
 _BIT_DAMAGE = STAT_FILTER_BITS["damage"]
 _BIT_DPS = STAT_FILTER_BITS["dps"]
@@ -47,7 +57,7 @@ class UnitRecord:
     """Pre-indexed representation of a single Towers of Babble unit."""
 
     __slots__ = (
-        "word", "word_upper", "length", "mask", "kind", "scrabble",
+        "word", "word_upper", "length", "mask", "kind", "scrabble", "word_value", "difficulty",
         "damage", "range", "attack_interval", "attack_speed", "attacks_per_second", "dps",
         "health", "armor", "is_cursed", "curse_effects",
         "harvest_amount", "harvest_interval", "harvest_speed", "harvest_rate",
@@ -77,10 +87,15 @@ class UnitRecord:
         kind = self.kind
 
         raw_scrabble = get("scrabble", 0)
-        self.scrabble: int = raw_scrabble if type(raw_scrabble) is int else int(raw_scrabble)
+        sc = raw_scrabble if type(raw_scrabble) is int else int(raw_scrabble)
+        if sc <= 0 and w:
+            sc = sum(SCRABBLE_POINTS.get(ch, 0) for ch in w)
+        self.scrabble: int = sc
+        self.word_value: float = compute_word_value(sc, self.length)
 
         is_cursed = bool(get("isCursed", False))
         self.is_cursed: bool = is_cursed
+        self.difficulty: Optional[str] = compute_word_difficulty(self.word_value, kind, self.length, is_cursed)
         raw_curse = get("curseEffects") if is_cursed else None
         curse_effects: Tuple[str, ...] = tuple([str(e) for e in raw_curse]) if raw_curse else ()
         self.curse_effects = curse_effects
@@ -322,7 +337,7 @@ class UnitRecord:
         """Return up to 3 preview stats as (val_text, label_text, tone)."""
         if self._preview_stats is None:
             self._preview_stats = self._compute_default_preview()
-        if priority_stat_key and priority_stat_key not in ("points", "alphabetical"):
+        if priority_stat_key and priority_stat_key not in ("points", "value", "alphabetical"):
             val = self.get_stat_value(priority_stat_key)
             if val is not None:
                 item = self._format_priority_stat(priority_stat_key, val)
@@ -432,6 +447,7 @@ class UnitDatabase:
 
     def __init__(self):
         self.units: List[UnitRecord] = []
+        self.by_word: Dict[str, UnitRecord] = {}
         self.available_tags: Set[str] = set()
         self.revision: int = 0
         self._base_records: List[UnitRecord] = []
@@ -445,6 +461,11 @@ class UnitDatabase:
         self.source_size_bytes: Optional[int] = None
         self.extra_source_path: str = ""
         self.extra_source_size_bytes: Optional[int] = None
+        self.semantic_index: Optional[SemanticIndex] = None
+        self.semantic_source_path: str = ""
+        self.semantic_source_size_bytes: Optional[int] = None
+        self.linked_game_folder: str = ""
+        self.last_synced_dictionary_words: Optional[Set[str]] = None
         self.max_len: int = 15
 
     def ensure_blacklist_loaded(self) -> None:
@@ -494,65 +515,136 @@ class UnitDatabase:
         base_ids = {id(r) for r in self._base_records}
         return sum(1 for r in self.units if id(r) not in base_ids)
 
-    def load_blacklist_data(self, contents: str, source_size_bytes: Optional[int] = None) -> int:
+    def load_blacklist_data(self, contents: str, source_size_bytes: Optional[int] = None, *, refresh: bool = True) -> int:
         self._blacklist_checked = True
         self.blacklisted_words = parse_word_list(contents)
         self.blacklist_size_bytes = source_size_bytes if source_size_bytes is not None else len(contents.encode("utf-8"))
         self.blacklist_loaded = True
-        self._refresh_records()
+        if refresh:
+            self._refresh_records()
         return len(self.units)
+
+    def load_semantic_data(
+        self,
+        data: Any,
+        source_label: str = "",
+        source_size_bytes: Optional[int] = None,
+    ) -> SemanticIndex:
+        idx = SemanticIndex.from_json_dict(
+            data,
+            source_path=source_label,
+            source_size_bytes=source_size_bytes,
+        )
+        self.semantic_index = idx
+        self.semantic_source_path = source_label
+        self.semantic_source_size_bytes = source_size_bytes
+        return idx
+
+    def get_semantic_bonuses(self, rec: UnitRecord) -> Tuple[List[Tuple[str, int]], bool]:
+        """Return ([(partner_word, bonus_pct), ...], ready) for a unit record."""
+        idx = self.semantic_index
+        if idx is None or not idx.loaded:
+            return [], True
+        if rec.kind == "MOD":
+            return idx.get_bonuses_for_mod(rec.word, self.blacklisted_words)
+        return idx.get_bonuses_for_host(rec.word, self.blacklisted_words), True
+
+    def load_from_game_folder(self, raw_path: str) -> str:
+        """Extract and load units, blacklist, cursed towers, semantic bonuses, and player dictionary."""
+        extracted = extract_game_files(raw_path)
+        self.linked_game_folder = str(extracted["game_root"])
+
+        if extracted["blacklist_text"] is not None:
+            self.blacklist_path = extracted["blacklist_path"]
+            self.load_blacklist_data(
+                extracted["blacklist_text"],
+                source_size_bytes=extracted["blacklist_size"],
+                refresh=False,
+            )
+        else:
+            self._blacklist_checked = True
+            self.blacklisted_words = set()
+            self.blacklist_size_bytes = None
+            self.blacklist_loaded = False
+
+        self.load_data(
+            extracted["units_data"],
+            source_label=str(extracted["units_path"]),
+            source_size_bytes=extracted["units_size"],
+            refresh=False,
+        )
+
+        if extracted["cursed_data"] is not None and extracted["cursed_data"]["units"]:
+            self.load_extra_data(
+                extracted["cursed_data"],
+                source_label=str(extracted["cursed_path"]),
+                source_size_bytes=extracted["cursed_size"],
+                refresh=False,
+            )
+        else:
+            self._extra_records = []
+            self.extra_source_path = ""
+            self.extra_source_size_bytes = None
+
+        sem = extracted.get("semantic_index")
+        if sem is not None and sem.loaded:
+            self.semantic_index = sem
+            self.semantic_source_path = sem.source_path
+            self.semantic_source_size_bytes = sem.source_size_bytes
+        else:
+            self.semantic_index = None
+            self.semantic_source_path = ""
+            self.semantic_source_size_bytes = None
+
+        dict_words = extracted.get("dictionary_words")
+        self.last_synced_dictionary_words = dict_words
+        if dict_words is not None:
+            sync_user_data_used_words(dict_words, game_folder=self.linked_game_folder)
+
+        self._refresh_records()
+        return self.linked_game_folder
 
     def _refresh_records(self) -> None:
         self.ensure_blacklist_loaded()
         records: List[UnitRecord] = []
+        by_word: Dict[str, UnitRecord] = {}
         append = records.append
         tags: Set[str] = set()
         tags_update = tags.update
         max_len = 2
         blacklisted = self.blacklisted_words
-        base_words: Set[str] = set()
-        base_add = base_words.add
+
+        # Extra records (e.g. cursed towers) take precedence over matching base units.
+        extra_by_word: Dict[str, UnitRecord] = {}
+        if self._extra_records:
+            for rec in self._extra_records:
+                w = rec.word
+                if w in extra_by_word or w in blacklisted:
+                    continue
+                extra_by_word[w] = rec
 
         for rec in self._base_records:
             w = rec.word
-            base_add(w)
-            if w in blacklisted:
+            if w in blacklisted or w in extra_by_word or w in by_word:
                 continue
             append(rec)
+            by_word[w] = rec
             tags_update(rec.effect_tags)
             if rec.length > max_len:
                 max_len = rec.length
 
-        if self._extra_records:
-            extra_words: Set[str] = set()
-            extra_add = extra_words.add
-            for rec in self._extra_records:
-                w = rec.word
-                if w in base_words or w in extra_words:
-                    continue
-                extra_add(w)
-                if w in blacklisted:
-                    continue
-                append(rec)
-                tags_update(rec.effect_tags)
-                if rec.length > max_len:
-                    max_len = rec.length
+        for w, rec in extra_by_word.items():
+            append(rec)
+            by_word[w] = rec
+            tags_update(rec.effect_tags)
+            if rec.length > max_len:
+                max_len = rec.length
 
         self.units = records
+        self.by_word = by_word
         self.available_tags = tags
         self.max_len = max_len
         self.revision += 1
-
-    def get_ordered_effect_options(self) -> Dict[str, str]:
-        opts: Dict[str, str] = {"": "Any effect / resource"}
-        seen: Set[str] = set()
-        for key in EFFECT_RESOURCE_ORDER:
-            if key in self.available_tags:
-                opts[key] = pretty_name(key)
-                seen.add(key)
-        for key in sorted(self.available_tags - seen):
-            opts[key] = pretty_name(key)
-        return opts
 
     def search(
         self,
@@ -632,8 +724,9 @@ class UnitDatabase:
                     if needed > wildcards:
                         continue
 
-            if effect_filter and effect_filter not in rec.effect_tags:
-                continue
+            if effect_filter:
+                if rec.kind != "HARVESTER" or effect_filter not in rec.effect_tags:
+                    continue
 
             w = rec.word
             if (starts and not w.startswith(starts)) or (ends and not w.endswith(ends)):
@@ -664,11 +757,11 @@ class UnitDatabase:
                 results.sort(key=lambda r: r.word, reverse=(not descending))
             return
 
-        if sort_by == "points":
+        if sort_by in ("points", "value"):
             if group_by_length:
-                results.sort(key=(lambda r: (-r.length, -r.scrabble, r.word)) if descending else (lambda r: (r.length, r.scrabble, r.word)))
+                results.sort(key=(lambda r: (-r.length, -r.word_value, r.word)) if descending else (lambda r: (r.length, r.word_value, r.word)))
             else:
-                results.sort(key=(lambda r: (-r.scrabble, -r.length, r.word)) if descending else (lambda r: (r.scrabble, r.length, r.word)))
+                results.sort(key=(lambda r: (-r.word_value, -r.length, r.word)) if descending else (lambda r: (r.word_value, r.length, r.word)))
             return
 
         val_sign = -1 if descending else 1
@@ -691,12 +784,12 @@ class UnitDatabase:
         if group_by_length:
             def grouped_stat_key(r: UnitRecord):
                 v = get_val(r)
-                return (len_sign * r.length, 1, 0.0, -r.scrabble, r.word) if v is None else (len_sign * r.length, 0, val_sign * v, -r.scrabble, r.word)
+                return (len_sign * r.length, 1, 0.0, -r.word_value, r.word) if v is None else (len_sign * r.length, 0, val_sign * v, -r.word_value, r.word)
             results.sort(key=grouped_stat_key)
         else:
             def stat_key(r: UnitRecord):
                 v = get_val(r)
-                return (1, 0.0, -r.scrabble, r.word) if v is None else (0, val_sign * v, -r.scrabble, r.word)
+                return (1, 0.0, -r.word_value, r.word) if v is None else (0, val_sign * v, -r.word_value, r.word)
             results.sort(key=stat_key)
 
 
@@ -709,8 +802,27 @@ def is_autoload_started() -> bool:
     return _DB_AUTOLOAD_STARTED
 
 
-def autoload_database() -> Optional[str]:
+def autoload_database(*, use_linked_game_folder: bool = True) -> Optional[str]:
     try:
+        if use_linked_game_folder:
+            saved_folder = read_saved_game_folder()
+            if saved_folder:
+                try:
+                    linked = GLOBAL_DB.load_from_game_folder(saved_folder)
+                    return f"game folder ({linked})"
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    print(f"Could not load from linked game folder '{saved_folder}': {exc}")
+
+        GLOBAL_DB.linked_game_folder = ""
+        GLOBAL_DB.last_synced_dictionary_words = None
+        GLOBAL_DB.semantic_index = None
+        GLOBAL_DB.semantic_source_path = ""
+        GLOBAL_DB.semantic_source_size_bytes = None
+        GLOBAL_DB.blacklist_path = resolve_blacklist_path()
+        GLOBAL_DB._blacklist_checked = False
+        GLOBAL_DB.blacklisted_words = set()
+        GLOBAL_DB.blacklist_size_bytes = None
+        GLOBAL_DB.blacklist_loaded = False
         GLOBAL_DB.ensure_blacklist_loaded()
         roots = resolve_data_search_roots()
         loaded_paths: List[str] = []
@@ -746,6 +858,18 @@ def autoload_database() -> Optional[str]:
                     GLOBAL_DB.extra_source_path = ""
                     GLOBAL_DB.extra_source_size_bytes = None
                     raise ValueError("No cursed towers were found.")
+                loaded_paths.append(str(path))
+                break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                print(f"Could not load {path.name}: {exc}")
+
+        for path in (r / "semantic.json" for r in roots):
+            if not path.is_file():
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+                data = json.loads(raw_bytes)
+                GLOBAL_DB.load_semantic_data(data, source_label=str(path), source_size_bytes=len(raw_bytes))
                 loaded_paths.append(str(path))
                 break
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:

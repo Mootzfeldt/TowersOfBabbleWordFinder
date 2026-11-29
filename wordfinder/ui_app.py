@@ -7,9 +7,11 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .config import (
     DEFAULT_DICTIONARY_URL,
+    DIFFICULTY_COLORS,
     HARVESTER_DEFAULTS,
     KIND_META,
     RESOURCE_COLORS,
+    RESOURCE_FILTER_OPTIONS,
     STAT_FILTER_BITS,
     STAT_FILTER_TOOLTIPS,
     STAT_FILTERS,
@@ -23,7 +25,8 @@ from .config import (
     normalize_dictionary_url,
     pretty_name,
 )
-from .database import DB_LOAD_EVENT, GLOBAL_DB, UnitRecord, is_autoload_started
+from .database import DB_LOAD_EVENT, GLOBAL_DB, UnitRecord, autoload_database, is_autoload_started
+from .game_extractor import build_cursed_units_from_text, clean_folder_path
 from .solver import find_exact_word_combinations
 from .storage import (
     load_user_data_json,
@@ -36,16 +39,18 @@ from .storage import (
 from .styles import get_custom_css
 
 PAGE_SIZE = 200
+SEMANTIC_PAGE_SIZE = 60
 _FILE_SUMMARY_LABELS = {
     "units": "UNITS JSON",
     "cursed": "CURSED WORDS JSON",
     "blacklist": "BLACKLIST TXT",
+    "semantic": "SEMANTIC JSON",
     "user_data": "USER DATA JSON",
 }
 
 
 def build_nicegui_app():
-    from nicegui import background_tasks, ui
+    from nicegui import app, background_tasks, ui
     from nicegui.translations import translations as nicegui_translations
 
     for entry in nicegui_translations.values():
@@ -60,6 +65,7 @@ def build_nicegui_app():
                 "favorites": [],
                 "used_words": [],
                 "dictionary_url": DEFAULT_DICTIONARY_URL,
+                "game_folder": "",
             }
             self.user_data_size_bytes: Optional[int] = None
             self.user_data_loaded = False
@@ -70,6 +76,7 @@ def build_nicegui_app():
             self.dictionary_url: str = normalize_dictionary_url(
                 self.user_data.get("dictionary_url", DEFAULT_DICTIONARY_URL)
             )
+            self.game_folder: str = clean_folder_path(self.user_data.get("game_folder", ""))
 
             # Deferred form state (applied on Find Words / Reset / Use)
             self.form_letters = ""
@@ -135,6 +142,7 @@ def build_nicegui_app():
             self.lbl_fav_count = self.lbl_curse_count = self.lbl_result_count = None
             self.stat_filter_container = self.results_container = None
             self.settings_dialog = self.inp_dictionary_url = None
+            self.inp_game_folder = self.lbl_game_folder_status = None
             self.settings_file_labels: Dict[str, Any] = {}
             self.settings_upload_boxes: Dict[str, Any] = {}
 
@@ -148,6 +156,10 @@ def build_nicegui_app():
                     GLOBAL_DB.extra_source_size_bytes,
                 ),
                 "blacklist": file_status(GLOBAL_DB.blacklist_loaded, GLOBAL_DB.blacklist_size_bytes),
+                "semantic": file_status(
+                    bool(GLOBAL_DB.semantic_index and GLOBAL_DB.semantic_index.loaded),
+                    GLOBAL_DB.semantic_source_size_bytes,
+                ),
                 "user_data": file_status(self.user_data_loaded, self.user_data_size_bytes),
             }
 
@@ -361,12 +373,12 @@ def build_nicegui_app():
             if self.group_by_length:
                 def grouped_sort_key(rec: UnitRecord):
                     score = sum((val * s) for k, s in inv_scales if (val := rec.get_positive_stat_change(k)) is not None)
-                    return (order_sign * rec.length, order_sign * score, -rec.scrabble, rec.word)
+                    return (order_sign * rec.length, order_sign * score, -rec.word_value, rec.word)
                 results.sort(key=grouped_sort_key)
             else:
                 def sort_key(rec: UnitRecord):
                     score = sum((val * s) for k, s in inv_scales if (val := rec.get_positive_stat_change(k)) is not None)
-                    return (order_sign * score, -rec.scrabble, rec.word)
+                    return (order_sign * score, -rec.word_value, rec.word)
                 results.sort(key=sort_key)
 
         def _find_exact_valid_word(self, matches: List[UnitRecord]) -> Optional[UnitRecord]:
@@ -485,16 +497,6 @@ def build_nicegui_app():
 
         def _refresh_dynamic_dropdowns(self) -> None:
             self._sync_length_options()
-            self._suppress_events = True
-            try:
-                eff_opts = GLOBAL_DB.get_ordered_effect_options()
-                self.sel_effect.options = eff_opts
-                if self.form_effect not in eff_opts:
-                    self.form_effect = ""
-                    self.sel_effect.value = ""
-                self.sel_effect.update()
-            finally:
-                self._suppress_events = False
 
         # ---- Input & Control Handlers ----
         def _set_deferred_field(self, attr: str, value: Any) -> None:
@@ -515,6 +517,13 @@ def build_nicegui_app():
                     self.applied_query["length_filter"] = None if self.form_length == "ALL" else int(self.form_length)
                 except ValueError:
                     self.applied_query["length_filter"] = None
+                self._update_pending_indicator()
+                self.run_applied_search(reset_pagination=True)
+
+        def on_resource_change(self, e) -> None:
+            self.form_effect = str(e.value or "")
+            if not self._suppress_events:
+                self.applied_query["effect_filter"] = self.form_effect
                 self._update_pending_indicator()
                 self.run_applied_search(reset_pagination=True)
 
@@ -804,11 +813,12 @@ def build_nicegui_app():
             base_sort_by = "alphabetical" if self.sort_mode == "alphabetical" else ("points" if self.sort_by == "combined_stats" else self.sort_by)
             favorites_key = frozenset(self.favorites) if self.favorites_only else None
             used_key = frozenset(self.used_words) if (self.used_only or self.hide_used) else None
+            effective_kinds = {"HARVESTER"} if q["effect_filter"] else self.selected_kinds
             base_key = (
                 GLOBAL_DB.revision, q["available_letters"], q["starts_with"], q["ends_with"],
                 q["contains"], q["in_order"], q["exact_amount"], q["length_filter"], q["effect_filter"],
                 self.favorites_only, favorites_key, self.used_only, self.hide_used, used_key,
-                frozenset(self.selected_kinds), self.show_two_letter_words,
+                frozenset(effective_kinds), self.show_two_letter_words,
             )
 
             if base_key == self._cached_base_key:
@@ -821,7 +831,7 @@ def build_nicegui_app():
                     length_filter=q["length_filter"], effect_filter=q["effect_filter"],
                     favorites_only=self.favorites_only, favorites=self.favorites,
                     used_only=self.used_only, hide_used=self.hide_used, used_words=self.used_words,
-                    kind_filters=self.selected_kinds, include_two_letter_words=self.show_two_letter_words,
+                    kind_filters=effective_kinds, include_two_letter_words=self.show_two_letter_words,
                     sort_results=False,
                 )
                 stat_counts = [0] * len(STAT_FILTERS)
@@ -1039,7 +1049,8 @@ def build_nicegui_app():
                                     ui.icon("check_circle", size="14px").style("color: #2E7D32;").tooltip("Used before")
 
                     with ui.row().classes("items-center gap-1.5 no-wrap shrink-0"):
-                        ui.label(f"{sum(r.scrabble for r in combination)} PTS").classes("babble-pts-tile")
+                        combo_val = sum(r.word_value for r in combination)
+                        ui.label(f"{fmt_num(combo_val, 1)} VALUE").classes("babble-pts-tile")
                         chevron_lbl = ui.label("▸").classes("text-xs font-bold").style("color: #595959; width: 10px; text-align: right;")
 
                 details_col = ui.column().classes("w-full gap-2 pt-2.5")
@@ -1107,13 +1118,14 @@ def build_nicegui_app():
                         def_btn.on("click.stop", lambda _e: None)
 
                     with ui.column().classes("items-end gap-1"):
+                        val_text = f"{fmt_num(rec.word_value, 1)} VALUE"
                         if include_chevron:
                             with ui.row().classes("items-center gap-1.5 no-wrap"):
-                                ui.label(f"{rec.scrabble} PTS").classes("babble-pts-tile")
+                                ui.label(val_text).classes("babble-pts-tile")
                                 chevron_lbl = ui.label("▸").classes("text-xs font-bold").style("color: #595959; width: 10px; text-align: right;")
                             ui.label(f"{rec.length} letters").classes("text-xs font-medium pr-3.5").style("color: #666666; line-height: 1;")
                         else:
-                            ui.label(f"{rec.scrabble} PTS").classes("babble-pts-tile")
+                            ui.label(val_text).classes("babble-pts-tile")
                             ui.label(f"{rec.length} letters").classes("text-xs font-medium").style("color: #666666; line-height: 1;")
 
             return preview_row, chevron_lbl
@@ -1162,14 +1174,17 @@ def build_nicegui_app():
 
                     ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
                     ui.label("TOWER STATS").classes("babble-field-lbl")
-                    self._render_stat_grid([
+                    tower_stats: List[Tuple[str, str, str]] = [
                         ("Damage", fmt_num(rec.damage, 2), self._cmp_tone(rec.damage, TOWER_DEFAULTS["damage"])),
                         ("DPS", fmt_num(rec.dps, 2), self._cmp_tone(rec.dps, TOWER_DEFAULTS["dps"])),
                         ("Attack Speed", f"{fmt_num(rec.attack_speed, 2)} ({fmt_num(rec.attacks_per_second, 2)}/sec)", self._cmp_tone(rec.attack_speed, TOWER_DEFAULTS["attackSpeed"])),
                         ("Range", fmt_num(rec.range, 2), self._cmp_tone(rec.range, TOWER_DEFAULTS["range"])),
                         ("HP", fmt_num(rec.health, 1), self._cmp_tone(rec.health, TOWER_DEFAULTS["health"])),
                         ("Armor", fmt_num(rec.armor, 2), self._cmp_tone(rec.armor, TOWER_DEFAULTS["armor"])),
-                    ])
+                    ]
+                    if rec.difficulty:
+                        tower_stats.append(("Difficulty", rec.difficulty, f"color:{DIFFICULTY_COLORS.get(rec.difficulty, '#111111')}"))
+                    self._render_stat_grid(tower_stats)
 
                 elif rec.kind == "HARVESTER":
                     if rec.harvest_resources:
@@ -1187,7 +1202,7 @@ def build_nicegui_app():
                     ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
                     ui.label("HARVESTER STATS").classes("babble-field-lbl")
                     arm_val = rec.armor if rec.armor is not None else 0.0
-                    self._render_stat_grid([
+                    harv_stats: List[Tuple[str, str, str]] = [
                         ("Harvest Amount", fmt_num(rec.harvest_amount, 2), self._cmp_tone(rec.harvest_amount, HARVESTER_DEFAULTS["harvestAmount"])),
                         ("Harvest Speed", f"{fmt_num(rec.harvest_speed, 2)}/s ({fmt_num(rec.harvest_interval, 3)}s)", self._cmp_tone(rec.harvest_speed, 1.0 / 3.2)),
                         ("Harvest Rate", f"{fmt_num(rec.harvest_rate, 2)}/s", self._cmp_tone(rec.harvest_rate, 2.0 / 3.2)),
@@ -1195,7 +1210,10 @@ def build_nicegui_app():
                         ("Resource Types", str(rec.harvest_types or 0), "pos" if (rec.harvest_types or 0) > 1 else "neutral"),
                         ("HP", fmt_num(rec.health, 1), self._cmp_tone(rec.health, HARVESTER_DEFAULTS["health"])),
                         ("Armor", fmt_num(arm_val, 2), "pos" if arm_val > 0.01 else "neutral"),
-                    ])
+                    ]
+                    if rec.difficulty:
+                        harv_stats.append(("Difficulty", rec.difficulty, f"color:{DIFFICULTY_COLORS.get(rec.difficulty, '#111111')}"))
+                    self._render_stat_grid(harv_stats)
 
                 else:  # MOD
                     if not rec.deltas:
@@ -1210,13 +1228,132 @@ def build_nicegui_app():
                                 if stat == "crit":
                                     ui.label(f"({format_crit_summary(val)})").classes("text-sm").style("color: #000000;")
 
+                self._render_semantic_bonuses(rec)
+
+        def _render_semantic_bonuses(self, rec: UnitRecord) -> None:
+            sem_idx = GLOBAL_DB.semantic_index
+            if sem_idx is None or not sem_idx.loaded:
+                return
+
+            is_mod = rec.kind == "MOD"
+            ui.separator().style("background-color: #C4C4C4; margin: 4px 0;")
+
+            section = ui.column().classes("w-full gap-1.5")
+            section.on("click.stop", lambda _e: None)
+
+            state: Dict[str, Any] = {
+                "filter": "",
+                "limit": SEMANTIC_PAGE_SIZE,
+                "matches": [],
+                "ready": True,
+            }
+
+            with section:
+                header_row = ui.row().classes("w-full items-center justify-between gap-2 flex-wrap")
+                with header_row:
+                    title_lbl = ui.label("SEMANTIC BONUSES (0 TOTAL)").classes("babble-field-lbl")
+                    controls_row = ui.row().classes("items-center gap-1.5 no-wrap")
+
+                chips_box = ui.column().classes("w-full gap-1.5")
+
+            def _partner_color(word: str) -> str:
+                partner = GLOBAL_DB.by_word.get(word)
+                if partner is not None:
+                    meta = KIND_META["CURSED"] if partner.is_cursed else KIND_META.get(partner.kind, KIND_META["TOWER"])
+                    return meta["color"]
+                return KIND_META["TOWER"]["color"] if is_mod else KIND_META["MOD"]["color"]
+
+            def _refresh_list() -> None:
+                if chips_box.is_deleted or chips_box.client.is_deleted:
+                    return
+                all_matches: List[Tuple[str, int]] = state["matches"]
+                ready: bool = state["ready"]
+                q = state["filter"].strip().lower()
+
+                filtered = [item for item in all_matches if q in item[0]] if q else all_matches
+
+                if not ready:
+                    title_lbl.set_text("SEMANTIC BONUSES (INDEXING...)")
+                else:
+                    title_lbl.set_text(f"SEMANTIC BONUSES ({len(all_matches):,} TOTAL)")
+
+                chips_box.clear()
+                with chips_box:
+                    if not ready:
+                        with ui.row().classes("items-center gap-2 py-1"):
+                            ui.spinner(size="xs", color="#5E35B1")
+                            ui.label("Indexing semantic bonuses in background...").classes("text-xs").style("color: #595959;")
+                    if not filtered:
+                        if ready:
+                            msg = "No matching semantic bonuses." if q else "No semantic bonuses for this word."
+                            ui.label(msg).classes("text-xs").style("color: #666666;")
+                        return
+
+                    visible = filtered[: state["limit"]]
+                    with ui.row().classes("w-full items-center gap-1.5 flex-wrap babble-sem-list"):
+                        for partner_word, pct in visible:
+                            color = _partner_color(partner_word)
+                            with ui.element("span").classes("babble-sem-chip").style(f"border-color: {color};"):
+                                ui.label(partner_word.upper()).style(f"color: {color};")
+                                ui.label(f"+{pct}%").classes("babble-sem-pct")
+
+                    rem = len(filtered) - len(visible)
+                    if rem > 0:
+                        with ui.row().classes("w-full items-center justify-between gap-2"):
+                            ui.label(f"Showing {len(visible):,} of {len(filtered):,}").classes("text-xs").style("color: #595959;")
+                            more_btn = ui.button(f"SHOW {min(SEMANTIC_PAGE_SIZE, rem)} MORE").props("unelevated dense").classes("babble-pill px-3 text-xs")
+                            more_btn.on("click.stop", lambda _e: _show_more())
+
+            def _show_more() -> None:
+                state["limit"] += SEMANTIC_PAGE_SIZE
+                _refresh_list()
+
+            def _load_matches() -> None:
+                matches, ready = GLOBAL_DB.get_semantic_bonuses(rec)
+                state["matches"] = matches
+                state["ready"] = ready
+
+            _load_matches()
+
+            with controls_row:
+                filter_inp = (
+                    ui.input(
+                        placeholder="SEARCH",
+                        on_change=lambda e: (
+                            state.update({"filter": str(e.value or ""), "limit": SEMANTIC_PAGE_SIZE}),
+                            _refresh_list(),
+                        ),
+                    )
+                    .props("outlined dense clearable")
+                    .classes("babble-input w-44")
+                    .style("font-size: 11px;")
+                )
+                filter_inp.on("click.stop", lambda _e: None)
+
+            controls_row.set_visibility(bool(state["matches"]) or not state["ready"])
+            _refresh_list()
+
+            if not state["ready"]:
+                async def _wait_thresholds() -> None:
+                    await asyncio.to_thread(sem_idx._thresholds_ready.wait)
+                    if chips_box.is_deleted or chips_box.client.is_deleted:
+                        return
+                    _load_matches()
+                    controls_row.set_visibility(bool(state["matches"]))
+                    _refresh_list()
+
+                background_tasks.create(_wait_thresholds(), name=f"semantic-wait-{rec.word}")
+
         @staticmethod
         def _render_stat_grid(items: List[Tuple[str, str, str]]) -> None:
             with ui.element("div").classes("w-full grid grid-cols-2 gap-x-6 gap-y-1 pt-0.5"):
                 for lbl, val, tone in items:
                     with ui.row().classes("items-baseline gap-1.5 no-wrap"):
                         ui.label(f"{lbl}:").classes("text-xs").style("color: #595959;")
-                        ui.label(val).classes(f"text-xs stat-{tone}")
+                        if tone.startswith("color:"):
+                            ui.label(val).classes("text-xs font-bold").style(f"color: {tone[6:]};")
+                        else:
+                            ui.label(val).classes(f"text-xs stat-{tone}")
 
         @staticmethod
         def _cmp_tone(val: Optional[float], default: float) -> str:
@@ -1255,6 +1392,47 @@ def build_nicegui_app():
                 bool(GLOBAL_DB.extra_source_path and any(r.is_cursed for r in GLOBAL_DB._extra_records)),
             )
             self._set_settings_file_status("blacklist", GLOBAL_DB.blacklist_size_bytes, GLOBAL_DB.blacklist_loaded)
+            self._set_settings_file_status(
+                "semantic",
+                GLOBAL_DB.semantic_source_size_bytes,
+                bool(GLOBAL_DB.semantic_index and GLOBAL_DB.semantic_index.loaded),
+            )
+            self._sync_game_folder_status()
+
+        def _sync_used_words_from_disk(self) -> None:
+            """Refresh in-memory user_data/used_words after linking or background dictionary sync."""
+            if self.user_data_path.is_file():
+                try:
+                    loaded = load_user_data_json(self.user_data_path)
+                    self.user_data = loaded
+                    self.favorites = set(loaded["favorites"])
+                    self.used_words = set(loaded.get("used_words", []))
+                    self.dictionary_url = normalize_dictionary_url(
+                        loaded.get("dictionary_url", DEFAULT_DICTIONARY_URL)
+                    )
+                    self.game_folder = clean_folder_path(loaded.get("game_folder", ""))
+                    self.user_data_size_bytes = self.user_data_path.stat().st_size
+                    self.user_data_loaded = True
+                    self._set_settings_file_status("user_data", self.user_data_size_bytes, True)
+                    self._sync_used_filter_controls()
+                    return
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+            if GLOBAL_DB.last_synced_dictionary_words is not None:
+                self.used_words = set(GLOBAL_DB.last_synced_dictionary_words)
+                self.user_data["used_words"] = sorted(self.used_words)
+                self._sync_used_filter_controls()
+
+        def _sync_game_folder_status(self) -> None:
+            if self.lbl_game_folder_status is None:
+                return
+            linked = bool(GLOBAL_DB.linked_game_folder)
+            if linked:
+                self.lbl_game_folder_status.set_text("Linked to game files")
+                self.lbl_game_folder_status.style("background-color: #2E7D32 !important;")
+            else:
+                self.lbl_game_folder_status.set_text("Not linked")
+                self.lbl_game_folder_status.style("background-color: #757575 !important;")
 
         def _build_settings_dialog(self) -> None:
             self.settings_dialog = ui.dialog()
@@ -1262,18 +1440,40 @@ def build_nicegui_app():
                 "units": GLOBAL_DB.source_size_bytes,
                 "cursed": GLOBAL_DB.extra_source_size_bytes,
                 "blacklist": GLOBAL_DB.blacklist_size_bytes,
+                "semantic": GLOBAL_DB.semantic_source_size_bytes,
                 "user_data": self.user_data_size_bytes,
             }
             loaders = [
                 ("units", "UNITS JSON", r"The file that contains most of the games words and their stats. This is found inside the game files in Towers of Babble\TowersOfBabble_Data\StreamingAssets.", ".json", self._handle_units_upload),
-                ("cursed", "CURSED WORDS JSON", "A file that was made by extracting data from the game containing the stats for Cursed Towers. This file does not exist implicitly inside the game files. (optional)", ".json", self._handle_cursed_upload),
+                ("cursed", "CURSED WORDS (JSON / TXT)", r"Extracted automatically when linking the game folder, or upload cursed_words.txt from StreamingAssets or a cursed_words.json file manually. (optional)", ".json,.txt", self._handle_cursed_upload),
                 ("blacklist", "BLACKLIST TXT", r"The file that contains the words the developer has blacklisted and therefore do not exist inside the game. This is found inside the game files in Towers of Babble\TowersOfBabble_Data\StreamingAssets. (optional, but will show invalid words in search result)", ".txt", self._handle_blacklist_upload),
+                ("semantic", "SEMANTIC JSON", "Contains semantic bonus pairings between mods and towers/harvesters. Extracted automatically from resources.assets when linking the game folder, or loaded from game_data/semantic.json offline. (optional)", ".json", self._handle_semantic_upload),
                 ("user_data", "USER DATA JSON", "A file for storing your data. Currently stores favorite words, used words and custom settings (such as your dictionary link). Should be missing if this is the first time you have opened the program, will be made when you favorite/use a word or save settings.", ".json", self._handle_user_data_upload),
             ]
 
             with self.settings_dialog, ui.card().classes("w-[760px] max-w-full").style("background: #F4F4F4; border: 1px solid #B7B7B7;"):
                 ui.label("OPTIONS").classes("text-sm font-bold").style("color: #222222;")
-                ui.label("All files are required to have a complete wordlist.").classes("text-xs").style("color: #595959;")
+                ui.label("Link the game folder for automatic updates, or load individual files below.").classes("text-xs").style("color: #595959;")
+
+                with ui.column().classes("w-full gap-1"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("GAME FOLDER (AUTO-EXTRACT)").classes("text-xs font-bold").style("color: #222222;")
+                        self.lbl_game_folder_status = ui.label("Not linked").classes("babble-file-status text-xs")
+                    ui.label(
+                        r"Select or paste your Towers of Babble install folder (e.g. C:\Program Files (x86)\Steam\steamapps\common\Towers of Babble). "
+                        "Automatically loads units.json, blacklist.txt, cursed towers, semantic bonuses, and syncs your in-game word dictionary into user_data.json on startup."
+                    ).classes("text-xs leading-relaxed").style("color: #595959;")
+                    with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                        self.inp_game_folder = ui.input(
+                            value=self.game_folder,
+                            placeholder=r"C:\Program Files (x86)\Steam\steamapps\common\Towers of Babble",
+                        ).props("outlined dense").classes("flex-grow babble-input")
+                        self.inp_game_folder.on("keydown.enter", lambda _e: background_tasks.create(self._link_game_folder()))
+                        ui.button("BROWSE", on_click=self._browse_game_folder).props("unelevated dense").classes("babble-pill px-3 h-9 text-xs")
+                        ui.button("LINK", on_click=lambda: self._link_game_folder()).props("unelevated dense").classes("babble-pill-blue px-4 h-9 text-xs")
+                        ui.button("UNLINK", on_click=self._unlink_game_folder).props("unelevated dense").classes("babble-pill px-3 h-9 text-xs")
+                    self._sync_game_folder_status()
+                ui.separator().style("background-color: #C4C4C4;")
 
                 for key, title, desc, accept, handler in loaders:
                     with ui.column().classes("w-full gap-1"):
@@ -1305,6 +1505,88 @@ def build_nicegui_app():
 
                 with ui.row().classes("w-full justify-end mt-2"):
                     ui.button("CLOSE", on_click=self.settings_dialog.close).props("unelevated dense").classes("babble-pill px-4")
+
+        async def _browse_game_folder(self) -> None:
+            selected: Optional[str] = None
+            initial_dir = self.game_folder or r"C:\Program Files (x86)\Steam\steamapps\common"
+            if app.native.main_window is not None:
+                try:
+                    import webview
+                    dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", 20)
+                    result = await app.native.main_window.create_file_dialog(dialog_type=dialog_type, directory=initial_dir)
+                    if result:
+                        selected = result[0] if isinstance(result, (list, tuple)) else str(result)
+                except Exception as exc:
+                    ui.notify(f"Could not open folder picker: {exc}", type="negative")
+                    return
+            else:
+                def _tk_pick() -> str:
+                    import tkinter as tk
+                    from tkinter import filedialog
+                    root = tk.Tk()
+                    root.withdraw()
+                    try:
+                        return filedialog.askdirectory(initialdir=initial_dir, title="Select Towers of Babble Folder") or ""
+                    finally:
+                        root.destroy()
+                try:
+                    selected = await asyncio.to_thread(_tk_pick)
+                except Exception as exc:
+                    ui.notify(f"Could not open folder picker: {exc}", type="negative")
+                    return
+
+            if selected:
+                if self.inp_game_folder is not None:
+                    self.inp_game_folder.value = selected
+                await self._link_game_folder(selected)
+
+        async def _link_game_folder(self, raw_path: Optional[str] = None) -> None:
+            candidate = clean_folder_path(
+                raw_path if raw_path is not None else (self.inp_game_folder.value if self.inp_game_folder is not None else "")
+            )
+            if not candidate:
+                ui.notify("Enter or browse to the Towers of Babble folder first.", type="warning")
+                return
+            try:
+                linked_root = await asyncio.to_thread(GLOBAL_DB.load_from_game_folder, candidate)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                ui.notify(f"Could not link game folder: {exc}", type="negative")
+                return
+
+            self.game_folder = linked_root
+            self.user_data["game_folder"] = linked_root
+            if GLOBAL_DB.last_synced_dictionary_words is not None:
+                self.used_words = set(GLOBAL_DB.last_synced_dictionary_words)
+                self.user_data["used_words"] = sorted(self.used_words)
+            if self.inp_game_folder is not None:
+                self.inp_game_folder.value = linked_root
+            self._save_user_data("Could not save linked game folder")
+            self._sync_used_filter_controls()
+            self._sync_db_file_statuses()
+            self._refresh_after_file_change()
+            cursed_n = sum(1 for r in GLOBAL_DB._extra_records if r.is_cursed)
+            synced_note = (
+                f", {len(self.used_words):,} dictionary words synced"
+                if GLOBAL_DB.last_synced_dictionary_words is not None
+                else ""
+            )
+            ui.notify(
+                f"Linked game folder: {len(GLOBAL_DB.units):,} units, {cursed_n:,} cursed towers, {len(GLOBAL_DB.blacklisted_words):,} blacklisted{synced_note}",
+                type="positive",
+                position="bottom-right",
+                timeout=3500,
+            )
+
+        async def _unlink_game_folder(self) -> None:
+            self.game_folder = ""
+            self.user_data["game_folder"] = ""
+            if self.inp_game_folder is not None:
+                self.inp_game_folder.value = ""
+            self._save_user_data("Could not clear linked game folder")
+            await asyncio.to_thread(autoload_database, use_linked_game_folder=False)
+            self._sync_db_file_statuses()
+            self._refresh_after_file_change()
+            ui.notify("Unlinked game folder (using local game_data folder)", type="info", position="bottom-right", timeout=2200)
 
         def _persist_dictionary_url(self, raw_url: str, notify_msg: str) -> None:
             normalized = normalize_dictionary_url(raw_url)
@@ -1354,17 +1636,28 @@ def build_nicegui_app():
 
         def _handle_cursed_upload(self, e) -> None:
             def _load(raw: bytes) -> Tuple[bool, str]:
-                data = json.loads(raw.decode("utf-8"))
+                text = raw.decode("utf-8")
+                if e.name.lower().endswith(".txt"):
+                    data = build_cursed_units_from_text(text)
+                else:
+                    data = json.loads(text)
                 validate_units_json(data, require_cursed=True)
                 count = GLOBAL_DB.load_extra_data(data, source_label=e.name, source_size_bytes=len(raw))
                 return any(r.is_cursed for r in GLOBAL_DB._extra_records), f"Loaded {count:,} cursed words from {e.name}"
-            self._run_upload("cursed", e, "cursed words JSON", _load)
+            self._run_upload("cursed", e, "cursed words", _load)
 
         def _handle_blacklist_upload(self, e) -> None:
             def _load(raw: bytes) -> Tuple[bool, str]:
                 count = GLOBAL_DB.load_blacklist_data(raw.decode("utf-8"), source_size_bytes=len(raw))
                 return GLOBAL_DB.blacklist_loaded, f"Loaded blacklist with {len(GLOBAL_DB.blacklisted_words):,} entries; {count:,} units remain"
             self._run_upload("blacklist", e, "blacklist", _load)
+
+        def _handle_semantic_upload(self, e) -> None:
+            def _load(raw: bytes) -> Tuple[bool, str]:
+                data = json.loads(raw.decode("utf-8"))
+                idx = GLOBAL_DB.load_semantic_data(data, source_label=e.name, source_size_bytes=len(raw))
+                return idx.loaded, f"Loaded semantic data ({len(idx.host_words):,} hosts, {len(idx.pairs_by_host):,} curated entries) from {e.name}"
+            self._run_upload("semantic", e, "semantic JSON", _load)
 
         def _handle_user_data_upload(self, e) -> None:
             def _load(raw: bytes) -> Tuple[bool, str]:
@@ -1375,6 +1668,18 @@ def build_nicegui_app():
                 self.dictionary_url = data["dictionary_url"]
                 if self.inp_dictionary_url is not None:
                     self.inp_dictionary_url.value = self.dictionary_url
+                self.game_folder = clean_folder_path(data.get("game_folder", ""))
+                if self.inp_game_folder is not None:
+                    self.inp_game_folder.value = self.game_folder
+                if self.game_folder:
+                    try:
+                        GLOBAL_DB.load_from_game_folder(self.game_folder)
+                        if GLOBAL_DB.last_synced_dictionary_words is not None:
+                            self.used_words = set(GLOBAL_DB.last_synced_dictionary_words)
+                            self.user_data["used_words"] = sorted(self.used_words)
+                        self._sync_db_file_statuses()
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                        pass
                 self.user_data_size_bytes = len(raw)
                 self.user_data_loaded = True
                 self._sync_used_filter_controls()
@@ -1493,8 +1798,8 @@ def build_nicegui_app():
                             ui.label("LENGTH").classes("babble-field-lbl")
                             self.sel_length = ui.select(options=self._get_length_options(), value="ALL", on_change=self.on_length_change).props("outlined dense options-dense").classes("w-full babble-input")
                         with ui.column().classes("gap-1"):
-                            ui.label("EFFECT / RESOURCE").classes("babble-field-lbl")
-                            self.sel_effect = ui.select(options=GLOBAL_DB.get_ordered_effect_options(), value="", on_change=lambda e: self._set_deferred_field("form_effect", str(e.value or ""))).props("outlined dense options-dense").classes("w-full babble-input")
+                            ui.label("RESOURCE").classes("babble-field-lbl")
+                            self.sel_effect = ui.select(options=RESOURCE_FILTER_OPTIONS, value="", on_change=self.on_resource_change).props("outlined dense options-dense").classes("w-full babble-input")
 
                     self.lbl_pending = ui.label("").classes("text-xs font-bold").style("color: #FF5604;")
                     self.lbl_pending.set_visibility(False)
@@ -1512,6 +1817,9 @@ def build_nicegui_app():
             ui.context.client.on_delete(lambda: (self._cancel_pending_stat_filter_search(), self._cancel_pending_clever_search()))
 
             if not is_autoload_started() or DB_LOAD_EVENT.is_set():
+                if GLOBAL_DB.last_synced_dictionary_words is not None:
+                    self._sync_used_words_from_disk()
+                self._sync_db_file_statuses()
                 self.run_applied_search(reset_pagination=True)
             else:
                 self.lbl_result_count.set_text("Loading word database...")
@@ -1524,6 +1832,8 @@ def build_nicegui_app():
                     await asyncio.to_thread(DB_LOAD_EVENT.wait)
                     if self.results_container is None or self.results_container.is_deleted or self.results_container.client.is_deleted:
                         return
+                    if GLOBAL_DB.last_synced_dictionary_words is not None:
+                        self._sync_used_words_from_disk()
                     self._sync_db_file_statuses()
                     self._refresh_dynamic_dropdowns()
                     self.run_applied_search(reset_pagination=True)
