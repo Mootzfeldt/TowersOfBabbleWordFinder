@@ -2052,7 +2052,7 @@ def build_nicegui_app():
                         with ui.row().classes("items-baseline gap-2"):
                             ui.label("TOWERS OF BABBLE").classes("text-2xl font-bold tracking-tight").style("color: #FF5604;")
                             ui.label("WORD FINDER").classes("text-xl font-bold tracking-tight").style("color: #595959;")
-                        ui.label("Enter available letters, then click FIND WORDS! Made by Levi. Version 3.").classes("text-xs").style("color: #595959;")
+                        ui.label("Enter available letters, then click FIND WORDS! Made by Levi. Version 4.").classes("text-xs").style("color: #595959;")
 
                     with ui.column().classes("items-end gap-1"):
                         ui.button(icon="settings", on_click=self.settings_dialog.open).props("flat round dense").style("width: 36px; height: 36px; color: #595959;").tooltip("Options and data files")

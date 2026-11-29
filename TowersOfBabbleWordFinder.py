@@ -16,7 +16,7 @@ from wordfinder.ui_app import build_nicegui_app
 
 def main() -> None:
     from nicegui import app
-
+    
     ui = build_nicegui_app()
     app.on_startup(start_autoload_in_background)
     app.native.window_args["min_size"] = (980, 860)
