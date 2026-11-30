@@ -18,7 +18,7 @@ If you do not have the dependicies you will need to install a few libraries, her
 ```
 py -m pip install nicegui pywebview numpy pyinstaller
 ```
-After building it you would need to move the folder `game_data` into the newly created folder inside `\dist\TowersOfBabbleWordFinder`
+After building it you would need to move the folder `game_data` into the newly created folder inside `\dist\TowersOfBabbleWordFinder` if you do not want to link the program directly to the game files.
 
 ## Open Source
 This is my first time publishing a repository publically and I am still in the process of learning. If you see anything wrong you are welcome to suggest/edit. I want this to be open source and I am very open to new features and bug fixes. The only thing is that I want it to match my design goals for the program, which are:
