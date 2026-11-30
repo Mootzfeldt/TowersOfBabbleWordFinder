@@ -1,12 +1,153 @@
-"""Native Windows titlebar styling and multi-window local port discovery."""
+"""Native Windows titlebar styling, startup compatibility helpers, and local port discovery."""
 
+import atexit
+import os
 import socket
 import sys
+import tempfile
+import traceback
+from pathlib import Path
 from typing import Any, List, Tuple
 
 TITLEBAR_BG_HEX = "#DDDDDD"
 TITLEBAR_TEXT_HEX = "#111111"
 _TITLEBAR_SUBCLASS_REFS: List[Any] = []
+_CRASH_REPORTED = False
+
+
+class _NullStream:
+    """Safe no-op stream for frozen --windowed processes where stdout/stderr is None."""
+
+    encoding = "utf-8"
+
+    def write(self, data: str) -> int:
+        return len(data) if data else 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+class _StderrCaptureStream(_NullStream):
+    """Captures stderr output in frozen --windowed processes to surface silent startup crashes."""
+
+    def __init__(self, max_chars: int = 65536):
+        self._chunks: List[str] = []
+        self._size = 0
+        self._max_chars = max_chars
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        if self._size < self._max_chars:
+            take = data[: self._max_chars - self._size]
+            self._chunks.append(take)
+            self._size += len(take)
+        return len(data)
+
+    def getvalue(self) -> str:
+        return "".join(self._chunks)
+
+
+def unblock_bundled_dlls() -> None:
+    """Strip Windows Mark-of-the-Web (Zone.Identifier) from bundled DLLs before .NET loads them."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return
+    root = Path(meipass)
+    if not root.is_dir():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            low = name.lower()
+            if low.endswith(".dll") or low.endswith(".pyd"):
+                try:
+                    os.remove(os.path.join(dirpath, name) + ":Zone.Identifier")
+                except OSError:
+                    pass
+
+
+def report_startup_error(details: str) -> None:
+    """Write a startup crash log and show a native Windows error dialog."""
+    global _CRASH_REPORTED
+    if _CRASH_REPORTED:
+        return
+    _CRASH_REPORTED = True
+
+    clean = (details or "Unknown startup error.").strip()
+    log_path = None
+    candidates: List[Path] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "startup_error.log")
+    candidates.append(Path(tempfile.gettempdir()) / "TowersOfBabbleWordFinder_error.log")
+
+    for candidate in candidates:
+        try:
+            candidate.write_text(clean + "\n", encoding="utf-8")
+            log_path = candidate
+            break
+        except OSError:
+            continue
+
+    if sys.platform != "win32":
+        return
+
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    summary = lines[-1] if lines else "Unknown error."
+    low = clean.lower()
+    hint = ""
+    if any(tok in low for tok in ("webview", "pythonnet", "clr", "0x80131515", "fileloadexception")):
+        hint = (
+            "\n\nTip: Make sure the ZIP was fully extracted, Windows did not block the DLLs, "
+            "and Microsoft Edge WebView2 Runtime is installed."
+        )
+    log_note = f"\n\nFull details saved to:\n{log_path}" if log_path else ""
+    msg = (
+        "Towers of Babble Word Finder failed to start.\n\n"
+        f"{summary}{hint}{log_note}"
+    )
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, msg, "Towers of Babble Word Finder — Startup Error", 0x10)
+    except Exception:
+        pass
+
+
+def install_frozen_crash_handler() -> None:
+    """Prevent NoneType stdout/stderr crashes and surface silent failures in --windowed builds."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+
+    if sys.stdout is None:
+        sys.stdout = _NullStream()  # type: ignore[assignment]
+
+    stderr_capture = None
+    if sys.stderr is None:
+        stderr_capture = _StderrCaptureStream()
+        sys.stderr = stderr_capture  # type: ignore[assignment]
+
+    prev_hook = sys.excepthook
+
+    def _excepthook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            prev_hook(exc_type, exc_value, exc_tb)
+            return
+        formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        report_startup_error(formatted)
+
+    sys.excepthook = _excepthook
+
+    if stderr_capture is not None:
+        def _check_captured_stderr() -> None:
+            text = stderr_capture.getvalue()
+            if "Traceback (most recent call last):" in text:
+                report_startup_error(text)
+
+        atexit.register(_check_captured_stderr)
 
 
 def _hex_to_colorref(hex_color: str) -> int:

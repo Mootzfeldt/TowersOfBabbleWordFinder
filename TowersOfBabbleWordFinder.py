@@ -3,20 +3,26 @@
 # Mostly written by AI, I (Levi) simply fixed formatting, functionality and other small things.
 
 import multiprocessing
+import sys
+import traceback
 
 from wordfinder.database import GLOBAL_DB, autoload_database, start_autoload_in_background
 from wordfinder.native_window import (
     TITLEBAR_BG_HEX,
     find_available_server_address,
     init_native_titlebar,
+    install_frozen_crash_handler,
+    report_startup_error,
+    unblock_bundled_dlls,
 )
 from wordfinder.solver import find_exact_word_combinations
 from wordfinder.ui_app import build_nicegui_app
 
 
 def main() -> None:
+    unblock_bundled_dlls()
     from nicegui import app
-    
+
     ui = build_nicegui_app()
     app.on_startup(start_autoload_in_background)
     app.native.window_args["min_size"] = (980, 860)
@@ -36,5 +42,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    install_frozen_crash_handler()
     multiprocessing.freeze_support()
-    main()
+    try:
+        main()
+    except Exception:
+        if getattr(sys, "frozen", False):
+            report_startup_error(traceback.format_exc())
+            sys.exit(1)
+        raise
