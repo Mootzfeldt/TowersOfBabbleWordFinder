@@ -12,8 +12,8 @@ KIND_META: Dict[str, Dict[str, str]] = {
 
 RESOURCE_COLORS: Dict[str, Tuple[str, str, str]] = {
     "ore": ("O", "#303030", "#AAAAAA"),
-    "crystal": ("C", "#134B73", "#88C9FE"),
-    "wood": ("W", "#1E5626", "#8BD094"),
+    "crystal": ("C", "#1565C0", "#BBDEFB"),
+    "wood": ("W", "#2E7D32", "#C8E6C9"),
 }
 
 TOWER_DEFAULTS: Dict[str, float] = {
@@ -94,6 +94,49 @@ STAT_FILTERS: List[Tuple[str, str, str, str]] = [
 
 STAT_FILTER_TOOLTIPS: Dict[str, str] = {
     "dps": "Not a stat found in the game — an approximation based on Damage, Attack Speed, and Crit.",
+}
+
+# Stats that keep their filter bit (used for sorting) but get no chip above the
+# results. DPS is offered as a SORT BY option instead.
+HIDDEN_STAT_FILTERS = frozenset({"dps"})
+
+SORT_MODE_OPTIONS: Dict[str, str] = {
+    "value": "Value",
+    "alphabetical": "Alphabetical",
+    "length": "Length",
+    "dps": "DPS",
+}
+
+FIELD_HELP: Dict[str, str] = {
+    "contains": (
+        "Letters the word must include. Wildcards:\n"
+        "?  = exactly one letter (e.g., ??? = three letters)\n"
+        "*  = any number of letters, or none (** is the same as *)\n\n"
+        "Q??A = 4-letter words with a Q and an A\n"
+        "Q*A = words of any length with a Q and an A\n"
+        "Q??A* = 4 or more letters, with a Q and an A\n\n"
+        "IN ORDER:\n"
+        "Q??A = Q, then exactly two letters, then A\n"
+        "Q*A = Q, then an A anywhere after it\n\n"
+        "EXACT AMOUNT:\n"
+        "Q??A = one Q, one A, and exactly two other letters\n"
+        "Q*A = one Q, one A, and optionally other letters\n"
+        "Q??A* = one Q, one A, and at least two other letters"
+    ),
+    "starts": (
+        "The start of the word. Wildcards:\n"
+        "?  = exactly one letter\n"
+        "*  = any number of letters, or none\n\n"
+        "Q??A = the first 4 letters are Q, any two letters, then A\n"
+        "Q*A = starts with Q, with an A anywhere after it"
+    ),
+    "ends": (
+        "The end of the word. Wildcards:\n"
+        "?  = exactly one letter\n"
+        "*  = any number of letters, or none\n\n"
+        "Q??A = the last 4 letters are Q, any two letters, then A\n"
+        "Q*A = ends in A, with a Q anywhere before it"
+    ),
 }
 
 STAT_FILTER_BITS: Dict[str, int] = {

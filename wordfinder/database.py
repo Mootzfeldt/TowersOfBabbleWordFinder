@@ -1,6 +1,7 @@
 """Unit data model, fast search/sort engine, and background database loader."""
 
 import json
+import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -27,6 +28,37 @@ from .storage import (
     sync_user_data_used_words,
 )
 from .upgrades import UpgradeCatalog
+
+
+def affix_matcher(raw: str, anchor: str):
+    """Build a word predicate for a Starts/Ends/Contains pattern.
+
+    ``anchor`` is "start", "end" or "any". ``*`` matches any run of letters
+    (repeated stars collapse to one) and ``?`` matches exactly one letter.
+    Returns None when the pattern is empty.
+    """
+    pat = "".join(ch for ch in str(raw).lower() if ("a" <= ch <= "z") or ch in "*?")
+    core = re.sub(r"\*+", "*", pat)
+    if anchor != "end":
+        core = core.rstrip("*")
+    if anchor != "start":
+        core = core.lstrip("*")
+    if not core:
+        return None
+    if "*" not in core and "?" not in core:
+        if anchor == "start":
+            return lambda w: w.startswith(core)
+        if anchor == "end":
+            return lambda w: w.endswith(core)
+        return lambda w: core in w
+    body = core.replace("*", ".*").replace("?", ".")
+    if anchor == "start":
+        rx = re.compile("^" + body)
+    elif anchor == "end":
+        rx = re.compile(body + "$")
+    else:
+        rx = re.compile(body)
+    return lambda w: rx.search(w) is not None
 
 _BIT_DAMAGE = STAT_FILTER_BITS["damage"]
 _BIT_DPS = STAT_FILTER_BITS["dps"]
@@ -937,6 +969,10 @@ class UnitDatabase:
         length_filter: Optional[int] = None,
         kind_filters: Optional[Set[str]] = None,
         effect_filter: str = "",
+        min_length: Optional[int] = None,
+        max_length: Optional[int] = None,
+        effect_filters: Optional[List[str]] = None,
+        effect_any: bool = False,
         favorites_only: bool = False,
         favorites: Optional[Set[str]] = None,
         used_only: bool = False,
@@ -949,9 +985,21 @@ class UnitDatabase:
         sort_results: bool = True,
     ) -> List[UnitRecord]:
         avail_clean = "".join(ch for ch in available_letters.lower() if ("a" <= ch <= "z") or ch in ("?", "*"))
-        starts = "".join(ch for ch in starts_with.lower() if "a" <= ch <= "z")
-        ends = "".join(ch for ch in ends_with.lower() if "a" <= ch <= "z")
-        cont = "".join(ch for ch in contains.lower() if "a" <= ch <= "z")
+        starts_match = affix_matcher(starts_with, "start")
+        ends_match = affix_matcher(ends_with, "end")
+        cont_raw = "".join(ch for ch in contains.lower() if ("a" <= ch <= "z") or ch in "*?")
+        cont = "".join(ch for ch in cont_raw if "a" <= ch <= "z")
+        # IN ORDER: Contains is an unanchored pattern (letters, ? and * gaps).
+        cont_order = affix_matcher(cont_raw, "any") if in_order else None
+        # Unordered: each ? adds one letter to the word length; without * the
+        # length is exact, with * it is a minimum.
+        cont_q = cont_raw.count("?")
+        cont_star = "*" in cont_raw
+        cont_len = len(cont) + cont_q if (not in_order and (cont_q or cont_star)) else 0
+
+        effects = [e for e in (effect_filters or []) if e]
+        if effect_filter and effect_filter not in effects:
+            effects.append(effect_filter)
 
         use_rack = bool(avail_clean)
         wildcards = avail_clean.count("?") + avail_clean.count("*")
@@ -985,6 +1033,12 @@ class UnitDatabase:
                 continue
             if length_filter is not None and rec.length != length_filter:
                 continue
+            if min_length is not None and rec.length < min_length:
+                continue
+            if max_length is not None and rec.length > max_length:
+                continue
+            if cont_len and (rec.length < cont_len if cont_star else rec.length != cont_len):
+                continue
 
             if use_rack:
                 if rec.length > rack_len:
@@ -1004,16 +1058,22 @@ class UnitDatabase:
                     if needed > wildcards:
                         continue
 
-            if effect_filter:
-                if rec.kind != "HARVESTER" or effect_filter not in rec.effect_tags:
+            if effects:
+                if rec.kind != "HARVESTER":
+                    continue
+                tags = rec.effect_tags
+                if effect_any:
+                    if not any(e in tags for e in effects):
+                        continue
+                elif not all(e in tags for e in effects):
                     continue
 
             w = rec.word
-            if (starts and not w.startswith(starts)) or (ends and not w.endswith(ends)):
+            if (starts_match and not starts_match(w)) or (ends_match and not ends_match(w)):
+                continue
+            if cont_order and not cont_order(w):
                 continue
             if cont:
-                if in_order and cont not in w:
-                    continue
                 if exact_amount and any(w.count(ch) != cnt for ch, cnt in cont_counts.items()):
                     continue
                 if not exact_amount and not in_order and any(w.count(ch) < cnt for ch, cnt in cont_counts.items()):
@@ -1026,6 +1086,13 @@ class UnitDatabase:
         return results
 
     def _sort_results(self, results: List[UnitRecord], sort_by: str, descending: bool, group_by_length: bool) -> None:
+        if sort_by == "length":
+            if descending:
+                results.sort(key=lambda r: (-r.length, -r.word_value, r.word))
+            else:
+                results.sort(key=lambda r: (r.length, -r.word_value, r.word))
+            return
+
         if sort_by == "alphabetical":
             if group_by_length:
                 if descending:

@@ -9,11 +9,14 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .config import (
     DEFAULT_DICTIONARY_URL,
     DIFFICULTY_COLORS,
+    FIELD_HELP,
     HARVESTER_DEFAULTS,
+    HIDDEN_STAT_FILTERS,
     KIND_META,
     RESOURCE_COLORS,
     RESOURCE_FILTER_OPTIONS,
     SCRABBLE_POINTS,
+    SORT_MODE_OPTIONS,
     STAT_FILTER_BITS,
     STAT_FILTER_TOOLTIPS,
     STAT_FILTERS,
@@ -90,8 +93,10 @@ def build_nicegui_app():
             self.form_exact_amount = False
             self.form_starts = ""
             self.form_ends = ""
-            self.form_length = "ALL"
-            self.form_effect = ""
+            self.form_min_len = "ALL"
+            self.form_max_len = "ALL"
+            self.form_effects: List[str] = []
+            self.form_effect_any = False
             self.applied_query: Dict[str, Any] = self._snapshot_form()
 
             # Immediate-update controls
@@ -142,9 +147,11 @@ def build_nicegui_app():
 
             # Widget references populated in build()
             self.inp_letters = self.inp_contains = self.inp_starts = self.inp_ends = None
-            self.sel_length = self.sel_effect = self.sel_order = None
+            self.sel_min_len = self.sel_max_len = self.sel_sort = self.sel_order = None
+            self.resource_buttons: Dict[str, Any] = {}
+            self.btn_effect_mode = None
             self.kind_buttons: Dict[str, Any] = {}
-            self.btn_sort_mode = self.btn_group = self.btn_two_letter_words = None
+            self.btn_group = self.btn_two_letter_words = None
             self.btn_clever_mode = self.btn_collapse_groups = None
             self.btn_used_only = self.btn_hide_used = self.btn_favorites = None
             self.btn_in_order = self.btn_exact = None
@@ -213,13 +220,19 @@ def build_nicegui_app():
                 ui.notify(f"{error_prefix}: {exc}", type="negative")
                 return False
 
-        def _snapshot_form(self) -> Dict[str, Any]:
-            length_val: Optional[int] = None
-            if self.form_length != "ALL":
+        def _length_range(self) -> Tuple[Optional[int], Optional[int]]:
+            def parse(v: str) -> Optional[int]:
                 try:
-                    length_val = int(self.form_length)
+                    return None if v == "ALL" else int(v)
                 except ValueError:
-                    pass
+                    return None
+            lo, hi = parse(self.form_min_len), parse(self.form_max_len)
+            if lo is not None and hi is not None and lo > hi:
+                lo, hi = hi, lo
+            return lo, hi
+
+        def _snapshot_form(self) -> Dict[str, Any]:
+            min_len, max_len = self._length_range()
             return {
                 "available_letters": self.form_letters,
                 "contains": self.form_contains,
@@ -227,9 +240,19 @@ def build_nicegui_app():
                 "exact_amount": self.form_exact_amount,
                 "starts_with": self.form_starts,
                 "ends_with": self.form_ends,
-                "length_filter": length_val,
-                "effect_filter": self.form_effect,
+                "min_length": min_len,
+                "max_length": max_len,
+                "effect_filters": tuple(self.form_effects),
+                "effect_any": self.form_effect_any,
             }
+
+        @staticmethod
+        def _field_label(text: str, help_key: str = "") -> None:
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                ui.label(text).classes("babble-field-lbl")
+                if help_key:
+                    with ui.icon("help_outline").classes("babble-help-icon"):
+                        ui.tooltip(FIELD_HELP[help_key]).classes("babble-help-tip")
 
         @staticmethod
         def _set_btn_colors(btn, bg: str, border: str, fg: str) -> None:
@@ -278,12 +301,26 @@ def build_nicegui_app():
                 self._set_btn_colors(button, color if selected else "#DCDCDC", color, "#FFFFFF" if selected else "#263238")
 
         def _sync_sort_mode_button(self) -> None:
-            if self.btn_sort_mode is None:
+            if self.sel_sort is None:
                 return
-            is_alpha = self.sort_mode == "alphabetical"
-            color = "#6A1B9A" if is_alpha else "#1565C0"
-            self.btn_sort_mode.set_text("ALPHABETICAL" if is_alpha else "VALUE")
-            self._set_btn_colors(self.btn_sort_mode, color, color, "#FFFFFF")
+            prev = self._suppress_events
+            self._suppress_events = True
+            try:
+                self.sel_sort.value = self.sort_mode
+            finally:
+                self._suppress_events = prev
+
+        def _sync_resource_controls(self) -> None:
+            for effect, btn in self.resource_buttons.items():
+                res = effect.split(":", 1)[1]
+                _letter, fg, _bg = RESOURCE_COLORS.get(res, ("?", "#111111", "#CCCCCC"))
+                selected = effect in self.form_effects
+                border = "#000000" if (res == "ore" and not selected) else fg
+                self._set_btn_colors(btn, fg if selected else "#DCDCDC", border, "#FFFFFF" if selected else "#111111")
+            if self.btn_effect_mode is not None:
+                self.btn_effect_mode.set_visibility(len(self.form_effects) > 1)
+                self.btn_effect_mode.set_text("MATCH ANY" if self.form_effect_any else "MATCH ALL")
+                self._sync_pill_style(self.btn_effect_mode, False)
 
         def _sync_clever_mode_button(self) -> None:
             if self.btn_clever_mode is None:
@@ -330,6 +367,8 @@ def build_nicegui_app():
             self._rendered_stat_filter_state.clear()
             with self.stat_filter_container:
                 for stat_key, label, active_bg, _active_fg in STAT_FILTERS:
+                    if stat_key in HIDDEN_STAT_FILTERS:
+                        continue
                     bg = lighten_stat_filter_color(active_bg)
                     btn = (
                         ui.button(on_click=lambda _e, key=stat_key: self.on_toggle_stat_filter(key))
@@ -351,6 +390,8 @@ def build_nicegui_app():
                 if not self.stat_filter_widgets:
                     return
             for stat_key, _label, active_bg, active_fg in STAT_FILTERS:
+                if stat_key not in self.stat_filter_widgets:
+                    continue
                 count = self.stat_filter_counts.get(stat_key, 0)
                 selected = stat_key in self.selected_stat_filters
                 state = (count, selected)
@@ -490,24 +531,25 @@ def build_nicegui_app():
         def _get_length_options(self) -> Dict[str, str]:
             max_l = max(GLOBAL_DB.max_len, 15)
             min_l = 2 if self.show_two_letter_words else 3
-            opts = {"ALL": "All lengths"}
-            for n in range(max_l, min_l - 1, -1):
-                opts[str(n)] = f"{n} letters"
+            opts = {"ALL": "Any"}
+            for n in range(min_l, max_l + 1):
+                opts[str(n)] = str(n)
             return opts
 
         def _sync_length_options(self) -> None:
-            if self.sel_length is None:
+            if self.sel_min_len is None or self.sel_max_len is None:
                 return
             opts = self._get_length_options()
             prev = self._suppress_events
             self._suppress_events = True
             try:
-                self.sel_length.options = opts
-                if self.form_length not in opts:
-                    self.form_length = "ALL"
-                    self.sel_length.value = "ALL"
-                    self.applied_query["length_filter"] = None
-                self.sel_length.update()
+                for attr, sel in (("form_min_len", self.sel_min_len), ("form_max_len", self.sel_max_len)):
+                    sel.options = opts
+                    if getattr(self, attr) not in opts:
+                        setattr(self, attr, "ALL")
+                        sel.value = "ALL"
+                    sel.update()
+                self.applied_query["min_length"], self.applied_query["max_length"] = self._length_range()
             finally:
                 self._suppress_events = prev
 
@@ -526,22 +568,29 @@ def build_nicegui_app():
             if not self._suppress_events:
                 self._update_pending_indicator()
 
-        def on_length_change(self, e) -> None:
-            self.form_length = str(e.value or "ALL")
+        def on_length_change(self, which: str, e) -> None:
+            setattr(self, "form_min_len" if which == "min" else "form_max_len", str(e.value or "ALL"))
             if not self._suppress_events:
-                try:
-                    self.applied_query["length_filter"] = None if self.form_length == "ALL" else int(self.form_length)
-                except ValueError:
-                    self.applied_query["length_filter"] = None
+                self.applied_query["min_length"], self.applied_query["max_length"] = self._length_range()
                 self._update_pending_indicator()
                 self.run_applied_search(reset_pagination=True)
 
-        def on_resource_change(self, e) -> None:
-            self.form_effect = str(e.value or "")
-            if not self._suppress_events:
-                self.applied_query["effect_filter"] = self.form_effect
-                self._update_pending_indicator()
-                self.run_applied_search(reset_pagination=True)
+        def on_toggle_resource(self, effect: str) -> None:
+            if effect in self.form_effects:
+                self.form_effects.remove(effect)
+            else:
+                self.form_effects.append(effect)
+            self._sync_resource_controls()
+            self.applied_query["effect_filters"] = tuple(self.form_effects)
+            self._update_pending_indicator()
+            self.run_applied_search(reset_pagination=True)
+
+        def on_toggle_effect_mode(self) -> None:
+            self.form_effect_any = not self.form_effect_any
+            self._sync_resource_controls()
+            self.applied_query["effect_any"] = self.form_effect_any
+            self._update_pending_indicator()
+            self.run_applied_search(reset_pagination=True)
 
         def on_toggle_in_order(self) -> None:
             self.form_in_order = not self.form_in_order
@@ -570,9 +619,10 @@ def build_nicegui_app():
             self._sync_clever_mode_button()
             self.run_applied_search(reset_pagination=True)
 
-        def on_toggle_sort_mode(self) -> None:
-            self.sort_mode = "alphabetical" if self.sort_mode == "value" else "value"
-            self._sync_sort_mode_button()
+        def on_sort_mode_change(self, e) -> None:
+            if self._suppress_events:
+                return
+            self.sort_mode = str(e.value or "value")
             self.run_applied_search(reset_pagination=True)
 
         def on_order_change(self, e) -> None:
@@ -616,7 +666,8 @@ def build_nicegui_app():
 
         def on_toggle_stat_filter(self, stat_key: str) -> None:
             (self.selected_stat_filters.remove if stat_key in self.selected_stat_filters else self.selected_stat_filters.add)(stat_key)
-            self.sort_mode = "value"
+            if self.sort_mode == "alphabetical":
+                self.sort_mode = "value"
             selected = [k for k, _, _, _ in STAT_FILTERS if k in self.selected_stat_filters]
             self.sort_by = "combined_stats" if len(selected) > 1 else (selected[0] if selected else "points")
             self._sync_sort_mode_button()
@@ -651,8 +702,10 @@ def build_nicegui_app():
         def on_reset(self) -> None:
             self._suppress_events = True
             try:
-                self.form_letters = self.form_contains = self.form_starts = self.form_ends = self.form_effect = ""
-                self.form_length = "ALL"
+                self.form_letters = self.form_contains = self.form_starts = self.form_ends = ""
+                self.form_min_len = self.form_max_len = "ALL"
+                self.form_effects = []
+                self.form_effect_any = False
                 self.form_in_order = self.form_exact_amount = False
                 self.selected_kinds = {"TOWER", "HARVESTER", "MOD"}
                 self.sort_by, self.sort_mode, self.descending = "points", "value", True
@@ -660,10 +713,11 @@ def build_nicegui_app():
                 self.favorites_only = self.used_only = self.hide_used = False
                 self.selected_stat_filters.clear()
 
-                for widget in (self.inp_letters, self.inp_contains, self.inp_starts, self.inp_ends, self.sel_effect):
+                for widget in (self.inp_letters, self.inp_contains, self.inp_starts, self.inp_ends):
                     widget.value = ""
-                self.sel_length.value = "ALL"
+                self.sel_min_len.value = self.sel_max_len.value = "ALL"
                 self._sync_length_options()
+                self._sync_resource_controls()
                 self.sel_order.value = "Descending"
                 self._sync_kind_filter_controls()
                 self._sync_sort_mode_button()
@@ -826,13 +880,17 @@ def build_nicegui_app():
                 self._render_results()
                 return
 
-            base_sort_by = "alphabetical" if self.sort_mode == "alphabetical" else ("points" if self.sort_by == "combined_stats" else self.sort_by)
+            if self.sort_mode in ("alphabetical", "length", "dps"):
+                base_sort_by = self.sort_mode
+            else:
+                base_sort_by = "points" if self.sort_by == "combined_stats" else self.sort_by
             favorites_key = frozenset(self.favorites) if self.favorites_only else None
             used_key = frozenset(self.used_words) if (self.used_only or self.hide_used) else None
-            effective_kinds = {"HARVESTER"} if q["effect_filter"] else self.selected_kinds
+            effective_kinds = {"HARVESTER"} if q["effect_filters"] else self.selected_kinds
             base_key = (
                 GLOBAL_DB.revision, q["available_letters"], q["starts_with"], q["ends_with"],
-                q["contains"], q["in_order"], q["exact_amount"], q["length_filter"], q["effect_filter"],
+                q["contains"], q["in_order"], q["exact_amount"], q["min_length"], q["max_length"],
+                q["effect_filters"], q["effect_any"],
                 self.favorites_only, favorites_key, self.used_only, self.hide_used, used_key,
                 frozenset(effective_kinds), self.show_two_letter_words,
             )
@@ -844,7 +902,8 @@ def build_nicegui_app():
                 base_matches = GLOBAL_DB.search(
                     available_letters=q["available_letters"], starts_with=q["starts_with"], ends_with=q["ends_with"],
                     contains=q["contains"], in_order=q["in_order"], exact_amount=q["exact_amount"],
-                    length_filter=q["length_filter"], effect_filter=q["effect_filter"],
+                    min_length=q["min_length"], max_length=q["max_length"],
+                    effect_filters=list(q["effect_filters"]), effect_any=q["effect_any"],
                     favorites_only=self.favorites_only, favorites=self.favorites,
                     used_only=self.used_only, hide_used=self.hide_used, used_words=self.used_words,
                     kind_filters=effective_kinds, include_two_letter_words=self.show_two_letter_words,
@@ -956,7 +1015,10 @@ def build_nicegui_app():
                         ui.label("Type letters above and click FIND WORDS, or adjust your filters.").classes("text-sm").style("color: #777777;")
                     return
 
-                active_stat = self.sort_by if (self.sort_mode == "value" and self.sort_by not in ("points", "combined_stats")) else None
+                if self.sort_mode == "dps":
+                    active_stat = "dps"
+                else:
+                    active_stat = self.sort_by if (self.sort_mode == "value" and self.sort_by not in ("points", "combined_stats")) else None
                 valid_word = self._find_exact_valid_word(matches)
                 if valid_word is not None:
                     ui.label(f"{valid_word.word_upper} is a valid word").classes("text-sm font-bold").style("color: #087007;")
@@ -2091,7 +2153,7 @@ def build_nicegui_app():
 
                             with ui.column().classes("gap-1"):
                                 ui.label("SORT BY").classes("babble-field-lbl")
-                                self.btn_sort_mode = ui.button("VALUE", on_click=self.on_toggle_sort_mode).props("unelevated dense no-caps").classes("babble-pill px-3 h-9 text-xs")
+                                self.sel_sort = ui.select(options=SORT_MODE_OPTIONS, value=self.sort_mode, on_change=self.on_sort_mode_change).props("outlined dense options-dense").classes("babble-input w-40")
                             self._sync_sort_mode_button()
 
                             with ui.column().classes("gap-1"):
@@ -2133,7 +2195,7 @@ def build_nicegui_app():
 
                     # Row 4: Contains + In Order + Exact Amount
                     with ui.column().classes("w-full gap-1"):
-                        ui.label("CONTAINS").classes("babble-field-lbl")
+                        self._field_label("CONTAINS", "contains")
                         with ui.row().classes("w-full items-center gap-2 no-wrap"):
                             self.inp_contains = ui.input(placeholder="Letters that must appear in the word…", on_change=lambda e: self._set_deferred_field("form_contains", str(e.value or ""))).props("outlined dense").classes("flex-grow babble-input babble-uppercase")
                             self.inp_contains.on("keydown.enter", lambda _e: self.on_find_words())
@@ -2145,19 +2207,31 @@ def build_nicegui_app():
                     # Row 5: Starts / Ends / Length / Effect
                     with ui.element("div").classes("w-full grid grid-cols-1 sm:grid-cols-4 gap-2"):
                         with ui.column().classes("gap-1"):
-                            ui.label("STARTS").classes("babble-field-lbl")
+                            self._field_label("STARTS", "starts")
                             self.inp_starts = ui.input(placeholder="Prefix…", on_change=lambda e: self._set_deferred_field("form_starts", str(e.value or ""))).props("outlined dense").classes("w-full babble-input babble-uppercase")
                             self.inp_starts.on("keydown.enter", lambda _e: self.on_find_words())
                         with ui.column().classes("gap-1"):
-                            ui.label("ENDS").classes("babble-field-lbl")
+                            self._field_label("ENDS", "ends")
                             self.inp_ends = ui.input(placeholder="Suffix…", on_change=lambda e: self._set_deferred_field("form_ends", str(e.value or ""))).props("outlined dense").classes("w-full babble-input babble-uppercase")
                             self.inp_ends.on("keydown.enter", lambda _e: self.on_find_words())
                         with ui.column().classes("gap-1"):
                             ui.label("LENGTH").classes("babble-field-lbl")
-                            self.sel_length = ui.select(options=self._get_length_options(), value="ALL", on_change=self.on_length_change).props("outlined dense options-dense").classes("w-full babble-input")
+                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                self.sel_min_len = ui.select(options=self._get_length_options(), value="ALL", on_change=lambda e: self.on_length_change("min", e)).props("outlined dense options-dense").classes("flex-1 min-w-0 babble-input")
+                                self.sel_min_len.tooltip("Minimum length")
+                                ui.label("to").classes("text-xs").style("color: #595959;")
+                                self.sel_max_len = ui.select(options=self._get_length_options(), value="ALL", on_change=lambda e: self.on_length_change("max", e)).props("outlined dense options-dense").classes("flex-1 min-w-0 babble-input")
+                                self.sel_max_len.tooltip("Maximum length")
                         with ui.column().classes("gap-1"):
                             ui.label("RESOURCE").classes("babble-field-lbl")
-                            self.sel_effect = ui.select(options=RESOURCE_FILTER_OPTIONS, value="", on_change=self.on_resource_change).props("outlined dense options-dense").classes("w-full babble-input")
+                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                for effect, label in RESOURCE_FILTER_OPTIONS.items():
+                                    if not effect:
+                                        continue
+                                    self.resource_buttons[effect] = ui.button(label.upper(), on_click=lambda _e, ef=effect: self.on_toggle_resource(ef)).props("unelevated dense no-caps").classes("babble-pill flex-1 min-w-0 px-1 h-9 text-xs")
+                            self.btn_effect_mode = ui.button("MATCH ALL", on_click=self.on_toggle_effect_mode).props("unelevated dense no-caps").classes("babble-pill px-2 h-7 text-xs self-start")
+                            self.btn_effect_mode.tooltip("ALL: harvesters must gather every selected resource. ANY: at least one of them.")
+                            self._sync_resource_controls()
 
                     self.lbl_pending = ui.label("").classes("text-xs font-bold").style("color: #FF5604;")
                     self.lbl_pending.set_visibility(False)

@@ -49,6 +49,9 @@ _CUSTOM_CSS_BODY = """
   .q-btn.babble-stat-filter .babble-stat-filter-count { background: #FFFFFF !important; color: #222222 !important; border-radius: 3px; font-size: 9px; font-weight: 800; line-height: 1.2; margin-right: 4px; padding: 1px 4px; }
   .q-btn.babble-stat-filter .babble-stat-filter-label { white-space: nowrap; }
   .babble-field-lbl { font-size: 11px; font-weight: 700; color: #595959; letter-spacing: 0.04em; text-transform: uppercase; }
+  .babble-help-icon { font-size: 15px; color: #8A8A8A; cursor: help; }
+  .babble-help-icon:hover { color: #1565C0; }
+  .babble-help-tip { white-space: pre-wrap; font-size: 12px; line-height: 1.45; max-width: 440px; font-family: ui-monospace, Consolas, monospace; }
   .stat-pos { color: #087007; font-weight: 700; }
   .stat-neg { color: #B83227; font-weight: 700; }
   .stat-neutral { color: #111111; font-weight: 700; }
