@@ -49,6 +49,25 @@ _CUSTOM_CSS_BODY = """
   .q-btn.babble-stat-filter .babble-stat-filter-count { background: #FFFFFF !important; color: #222222 !important; border-radius: 3px; font-size: 9px; font-weight: 800; line-height: 1.2; margin-right: 4px; padding: 1px 4px; }
   .q-btn.babble-stat-filter .babble-stat-filter-label { white-space: nowrap; }
   .babble-field-lbl { font-size: 11px; font-weight: 700; color: #595959; letter-spacing: 0.04em; text-transform: uppercase; }
+  .babble-qflag { font-size: 10px; font-weight: 800; letter-spacing: 0.04em; border-radius: 4px; padding: 1px 6px; color: #FFFFFF; white-space: nowrap; line-height: 1.4; }
+  .babble-qslot { background: #FFFFFF; border: 1px solid #D0D0D0; border-radius: 8px; padding: 8px 10px; }
+  .babble-qslot-done { background: #F1F8E9; }
+  .babble-reward-box { background: #FFF8E1; border: 1px solid #FFD54F; border-radius: 6px; padding: 8px; }
+  .babble-boost-chip { background: #FFF8E1; border: 1px solid #FFD54F; border-radius: 999px; padding: 0 4px 0 10px; font-size: 12px; font-weight: 700; color: #7A5B00; }
+  .babble-qhit { justify-content: flex-start !important; text-align: left; font-size: 12px; color: #111111 !important; border-radius: 6px; }
+  .babble-qhit .q-btn__content { justify-content: flex-start; text-align: left; display: block; }
+  .babble-qhit-on { background: #E3F2FD !important; }
+  .babble-q-help { background: #DCDCDC !important; color: #111111 !important; min-width: 20px !important; min-height: 20px !important; font-weight: 800; }
+  .babble-quest-dialog { max-width: 900px; width: 92vw; }
+  .babble-quest-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .babble-quest-table th, .babble-quest-table td { border-bottom: 1px solid #E0E0E0; padding: 4px 6px; text-align: left; vertical-align: top; }
+  .babble-quest-table th { font-size: 11px; color: #595959; text-transform: uppercase; }
+  .babble-quest-table .num { text-align: right; white-space: nowrap; }
+  .babble-quest-table .yes { color: #2E7D32; font-weight: 700; white-space: nowrap; }
+  .babble-quest-table .no { color: #8A8A8A; white-space: nowrap; }
+  .babble-help-icon { font-size: 15px; color: #8A8A8A; cursor: help; }
+  .babble-help-icon:hover { color: #1565C0; }
+  .babble-help-tip { white-space: pre-wrap; font-size: 12px; line-height: 1.45; max-width: 440px; font-family: ui-monospace, Consolas, monospace; }
   .stat-pos { color: #087007; font-weight: 700; }
   .stat-neg { color: #B83227; font-weight: 700; }
   .stat-neutral { color: #111111; font-weight: 700; }
