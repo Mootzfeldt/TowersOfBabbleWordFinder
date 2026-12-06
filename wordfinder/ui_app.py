@@ -9,11 +9,14 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from .config import (
     DEFAULT_DICTIONARY_URL,
     DIFFICULTY_COLORS,
+    FIELD_HELP,
     HARVESTER_DEFAULTS,
+    HIDDEN_STAT_FILTERS,
     KIND_META,
     RESOURCE_COLORS,
     RESOURCE_FILTER_OPTIONS,
     SCRABBLE_POINTS,
+    SORT_MODE_OPTIONS,
     STAT_FILTER_BITS,
     STAT_FILTER_TOOLTIPS,
     STAT_FILTERS,
@@ -29,6 +32,24 @@ from .config import (
 )
 from .database import DB_LOAD_EVENT, GLOBAL_DB, UnitRecord, autoload_database, is_autoload_started
 from .game_extractor import build_cursed_units_from_text, clean_folder_path
+from .quests import (
+    GLOBAL_BUFF_BY_KEY,
+    GLOBAL_BUFFS,
+    MYSTERY,
+    QUEST_GOAL_WORDS,
+    QUEST_KINDS,
+    SCOPE_TEXT,
+    SLOT_COLORS,
+    SLOT_NAMES,
+    SLOT_TAGS,
+    QuestSlot,
+    active_word_quests,
+    boost_text,
+    boosts_for,
+    kind_options,
+    normalize_boosts,
+    quest_hits,
+)
 from .solver import find_exact_word_combinations
 from .storage import (
     load_user_data_json,
@@ -90,8 +111,10 @@ def build_nicegui_app():
             self.form_exact_amount = False
             self.form_starts = ""
             self.form_ends = ""
-            self.form_length = "ALL"
-            self.form_effect = ""
+            self.form_min_len = "ALL"
+            self.form_max_len = "ALL"
+            self.form_effects: List[str] = []
+            self.form_effect_any = False
             self.applied_query: Dict[str, Any] = self._snapshot_form()
 
             # Immediate-update controls
@@ -130,6 +153,10 @@ def build_nicegui_app():
             self._cached_max_changes: Dict[str, float] = {}
             self._cached_sorted_key: Optional[Tuple[Any, ...]] = None
             self._cached_sorted_matches: List[UnitRecord] = []
+            self._cached_quest_key: Optional[Tuple[Any, ...]] = None
+            self._max_changes_quest_filtered = False
+            self._cached_quest_counts: List[Optional[int]] = [None, None, None]
+            self._cached_quest_hits: Dict[int, int] = {}
             self._cached_clever_key: Optional[Tuple[Any, ...]] = None
             self._cached_clever_result: Optional[Tuple[List[Tuple[UnitRecord, ...]], Dict[int, List[Tuple[UnitRecord, ...]]], bool]] = None
             self.stat_filter_widgets: Dict[str, Tuple[Any, Any]] = {}
@@ -140,11 +167,39 @@ def build_nicegui_app():
             self.group_visible_limits: Dict[Tuple[str, int], int] = {}
             self._suppress_events = False
 
+            # Quests (saved in user_data.json)
+            raw_quests = self.user_data.get("quests")
+            raw_quests = raw_quests if isinstance(raw_quests, list) and len(raw_quests) == 3 else [None, None, None]
+            self.quests: List[QuestSlot] = [QuestSlot.from_json(q, i) for i, q in enumerate(raw_quests)]
+            self.quest_boosts: List[Dict[str, Any]] = normalize_boosts(self.user_data.get("quest_boosts"))
+            quest_prefs = self.user_data.get("quest_prefs") if isinstance(self.user_data.get("quest_prefs"), dict) else {}
+            self.quest_only = bool(quest_prefs.get("quest_only", False))
+            self.quest_collapsed = bool(quest_prefs.get("collapsed", False))
+            self.mystery_hits: Dict[int, Set[str]] = {}
+            self.mystery_results: Dict[int, List[Tuple[str, str, float]]] = {}
+            self.quest_counts: List[Optional[int]] = [None, None, None]
+            self.base_words: Set[str] = set()
+            self._quest_active: List[Any] = []
+            self._quest_ctx: Dict[str, Any] = {}
+            self.quest_panel_body = self.quest_summary_row = self.quest_boosts_row = None
+            self.btn_quest_collapse = self.btn_quest_only = self.quest_dialog = None
+            self.lbl_quest_counts_row = None
+            self.quest_slot_containers: List[Any] = []
+            self.quest_count_labels: Dict[int, Any] = {}
+            self.mystery_hit_containers: Dict[int, Any] = {}
+            if any(q.kind == "DefinitionWord" for q in self.quests):
+                MYSTERY.load()
+                for i, q in enumerate(self.quests):
+                    if q.kind == "DefinitionWord":
+                        self._update_mystery_hits(i)
+
             # Widget references populated in build()
             self.inp_letters = self.inp_contains = self.inp_starts = self.inp_ends = None
-            self.sel_length = self.sel_effect = self.sel_order = None
+            self.sel_min_len = self.sel_max_len = self.sel_sort = self.sel_order = None
+            self.resource_buttons: Dict[str, Any] = {}
+            self.btn_effect_mode = None
             self.kind_buttons: Dict[str, Any] = {}
-            self.btn_sort_mode = self.btn_group = self.btn_two_letter_words = None
+            self.btn_group = self.btn_two_letter_words = None
             self.btn_clever_mode = self.btn_collapse_groups = None
             self.btn_used_only = self.btn_hide_used = self.btn_favorites = None
             self.btn_in_order = self.btn_exact = None
@@ -200,6 +255,7 @@ def build_nicegui_app():
                     print(f"Could not migrate {legacy_path.name}: {exc}")
 
         def _save_user_data(self, error_prefix: str, *, mark_unloaded_on_error: bool = False) -> bool:
+            self._store_quest_state()
             try:
                 save_user_data_json(self.user_data_path, self.user_data)
                 self.user_data_size_bytes = self.user_data_path.stat().st_size
@@ -213,13 +269,19 @@ def build_nicegui_app():
                 ui.notify(f"{error_prefix}: {exc}", type="negative")
                 return False
 
-        def _snapshot_form(self) -> Dict[str, Any]:
-            length_val: Optional[int] = None
-            if self.form_length != "ALL":
+        def _length_range(self) -> Tuple[Optional[int], Optional[int]]:
+            def parse(v: str) -> Optional[int]:
                 try:
-                    length_val = int(self.form_length)
+                    return None if v == "ALL" else int(v)
                 except ValueError:
-                    pass
+                    return None
+            lo, hi = parse(self.form_min_len), parse(self.form_max_len)
+            if lo is not None and hi is not None and lo > hi:
+                lo, hi = hi, lo
+            return lo, hi
+
+        def _snapshot_form(self) -> Dict[str, Any]:
+            min_len, max_len = self._length_range()
             return {
                 "available_letters": self.form_letters,
                 "contains": self.form_contains,
@@ -227,9 +289,19 @@ def build_nicegui_app():
                 "exact_amount": self.form_exact_amount,
                 "starts_with": self.form_starts,
                 "ends_with": self.form_ends,
-                "length_filter": length_val,
-                "effect_filter": self.form_effect,
+                "min_length": min_len,
+                "max_length": max_len,
+                "effect_filters": tuple(self.form_effects),
+                "effect_any": self.form_effect_any,
             }
+
+        @staticmethod
+        def _field_label(text: str, help_key: str = "") -> None:
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                ui.label(text).classes("babble-field-lbl")
+                if help_key:
+                    with ui.icon("help_outline").classes("babble-help-icon"):
+                        ui.tooltip(FIELD_HELP[help_key]).classes("babble-help-tip")
 
         @staticmethod
         def _set_btn_colors(btn, bg: str, border: str, fg: str) -> None:
@@ -278,12 +350,26 @@ def build_nicegui_app():
                 self._set_btn_colors(button, color if selected else "#DCDCDC", color, "#FFFFFF" if selected else "#263238")
 
         def _sync_sort_mode_button(self) -> None:
-            if self.btn_sort_mode is None:
+            if self.sel_sort is None:
                 return
-            is_alpha = self.sort_mode == "alphabetical"
-            color = "#6A1B9A" if is_alpha else "#1565C0"
-            self.btn_sort_mode.set_text("ALPHABETICAL" if is_alpha else "VALUE")
-            self._set_btn_colors(self.btn_sort_mode, color, color, "#FFFFFF")
+            prev = self._suppress_events
+            self._suppress_events = True
+            try:
+                self.sel_sort.value = self.sort_mode
+            finally:
+                self._suppress_events = prev
+
+        def _sync_resource_controls(self) -> None:
+            for effect, btn in self.resource_buttons.items():
+                res = effect.split(":", 1)[1]
+                _letter, fg, _bg = RESOURCE_COLORS.get(res, ("?", "#111111", "#CCCCCC"))
+                selected = effect in self.form_effects
+                border = "#000000" if (res == "ore" and not selected) else fg
+                self._set_btn_colors(btn, fg if selected else "#DCDCDC", border, "#FFFFFF" if selected else "#111111")
+            if self.btn_effect_mode is not None:
+                self.btn_effect_mode.set_visibility(len(self.form_effects) > 1)
+                self.btn_effect_mode.set_text("MATCH ANY" if self.form_effect_any else "MATCH ALL")
+                self._sync_pill_style(self.btn_effect_mode, False)
 
         def _sync_clever_mode_button(self) -> None:
             if self.btn_clever_mode is None:
@@ -308,11 +394,26 @@ def build_nicegui_app():
             if self.lbl_fav_count is None or self.lbl_curse_count is None:
                 return
             has_letters = any(("a" <= ch.lower() <= "z") or ch in ("?", "*") for ch in self.applied_query["available_letters"])
+            if self.lbl_quest_counts_row is not None:
+                self.lbl_quest_counts_row.clear()
             if not has_letters:
                 for lbl in (self.lbl_fav_count, self.lbl_curse_count):
                     lbl.set_text("")
                     lbl.set_visibility(False)
                 return
+
+            # One colored count per active word quest, in the same colors as the MAJOR / Q1 / Q2 word tags.
+            if self.lbl_quest_counts_row is not None and self._quest_active:
+                with self.lbl_quest_counts_row:
+                    for i, q, d in self._quest_active:
+                        self._quest_ctx["slot"] = i
+                        n = sum(1 for r in self.current_matches if d.test(r, q, self._quest_ctx))
+                        if not n:
+                            continue
+                        with ui.row().classes("items-center gap-1 no-wrap") as row:
+                            self._quest_flag(i, SLOT_TAGS[i])
+                            ui.label(f"{n:,} {'word' if n == 1 else 'words'}").classes("text-xs font-bold").style(f"color: {SLOT_COLORS[i][1]};")
+                        row.tooltip(f"{SLOT_NAMES[i]}: {d.title(q)}")
 
             fav_n = sum(1 for r in self.current_matches if r.word in self.favorites)
             self.lbl_fav_count.set_text(f"♥ {fav_n:,} {'favorite' if fav_n == 1 else 'favorites'} found" if fav_n else "")
@@ -330,6 +431,8 @@ def build_nicegui_app():
             self._rendered_stat_filter_state.clear()
             with self.stat_filter_container:
                 for stat_key, label, active_bg, _active_fg in STAT_FILTERS:
+                    if stat_key in HIDDEN_STAT_FILTERS:
+                        continue
                     bg = lighten_stat_filter_color(active_bg)
                     btn = (
                         ui.button(on_click=lambda _e, key=stat_key: self.on_toggle_stat_filter(key))
@@ -351,6 +454,8 @@ def build_nicegui_app():
                 if not self.stat_filter_widgets:
                     return
             for stat_key, _label, active_bg, active_fg in STAT_FILTERS:
+                if stat_key not in self.stat_filter_widgets:
+                    continue
                 count = self.stat_filter_counts.get(stat_key, 0)
                 selected = stat_key in self.selected_stat_filters
                 state = (count, selected)
@@ -490,29 +595,360 @@ def build_nicegui_app():
         def _get_length_options(self) -> Dict[str, str]:
             max_l = max(GLOBAL_DB.max_len, 15)
             min_l = 2 if self.show_two_letter_words else 3
-            opts = {"ALL": "All lengths"}
-            for n in range(max_l, min_l - 1, -1):
-                opts[str(n)] = f"{n} letters"
+            opts = {"ALL": "Any"}
+            for n in range(min_l, max_l + 1):
+                opts[str(n)] = str(n)
             return opts
 
         def _sync_length_options(self) -> None:
-            if self.sel_length is None:
+            if self.sel_min_len is None or self.sel_max_len is None:
                 return
             opts = self._get_length_options()
             prev = self._suppress_events
             self._suppress_events = True
             try:
-                self.sel_length.options = opts
-                if self.form_length not in opts:
-                    self.form_length = "ALL"
-                    self.sel_length.value = "ALL"
-                    self.applied_query["length_filter"] = None
-                self.sel_length.update()
+                for attr, sel in (("form_min_len", self.sel_min_len), ("form_max_len", self.sel_max_len)):
+                    sel.options = opts
+                    if getattr(self, attr) not in opts:
+                        setattr(self, attr, "ALL")
+                        sel.value = "ALL"
+                    sel.update()
+                self.applied_query["min_length"], self.applied_query["max_length"] = self._length_range()
             finally:
                 self._suppress_events = prev
 
         def _refresh_dynamic_dropdowns(self) -> None:
             self._sync_length_options()
+
+        # ---- Quests ----
+        def _store_quest_state(self) -> None:
+            if not hasattr(self, "quests"):
+                return
+            self.user_data["quests"] = [q.to_json() for q in self.quests]
+            self.user_data["quest_boosts"] = list(self.quest_boosts)
+            self.user_data["quest_prefs"] = {"quest_only": self.quest_only, "collapsed": self.quest_collapsed}
+
+        def _save_quests(self) -> None:
+            self._save_user_data("Could not save quests")
+
+        def _refresh_quest_context(self) -> None:
+            self._quest_active = active_word_quests(self.quests)
+            rack = "".join(ch for ch in self.applied_query["available_letters"].lower() if ("a" <= ch <= "z") or ch in ("?", "*"))
+            self._quest_ctx = {"rack_len": len(rack), "mystery_hits": self.mystery_hits}
+
+        def _rec_quest_hits(self, rec: UnitRecord) -> List[int]:
+            if not self._quest_active:
+                return []
+            return quest_hits(rec, self._quest_active, self._quest_ctx)
+
+        @staticmethod
+        def _quest_flag(slot: int, text: str, tip: str = ""):
+            bg, _fg = SLOT_COLORS[slot]
+            lbl = ui.label(text).classes("babble-qflag").style(f"background: {bg};")
+            if tip:
+                lbl.tooltip(tip)
+            return lbl
+
+        def _render_quest_flags(self, rec: UnitRecord) -> None:
+            for i, q, d in self._quest_active:
+                self._quest_ctx["slot"] = i
+                if not d.test(rec, q, self._quest_ctx):
+                    continue
+                extra = d.flag_fn(rec, q) if d.flag_fn else ""
+                self._quest_flag(i, f"{SLOT_TAGS[i]} {extra}".strip(), d.title(q))
+
+        def _render_boost_line(self, rec: UnitRecord) -> None:
+            items = boosts_for(rec.kind, self.quest_boosts)
+            if not items:
+                return
+            noun = "tower" if rec.kind == "TOWER" else "harvester"
+            ui.label("★ " + " · ".join(boost_text(k, v) for k, v in items)).classes("text-xs font-bold pl-7").style(
+                "color: #B8860B;"
+            ).tooltip(f"Global upgrades from major quests (apply to every {noun})")
+
+        def _update_mystery_hits(self, i: int) -> None:
+            q = self.quests[i]
+            query = q.def_query.strip()
+            if q.kind != "DefinitionWord" or not query:
+                self.mystery_hits.pop(i, None)
+                self.mystery_results.pop(i, None)
+                return
+            MYSTERY.load()
+            res = MYSTERY.search(query, q.def_len)
+            self.mystery_results[i] = res
+            self.mystery_hits[i] = {r[0] for r in res}
+
+        def _render_mystery_hits(self, i: int) -> None:
+            box = self.mystery_hit_containers.get(i)
+            if box is None or box.is_deleted:
+                return
+            box.clear()
+            q = self.quests[i]
+            with box:
+                if q.pick:
+                    d = MYSTERY.defs.get(q.pick, "")
+                    btn = ui.button(on_click=lambda _e, i=i: self._on_mystery_pick(i, q.pick)).props("flat dense no-caps align=left").classes("babble-qhit babble-qhit-on w-full")
+                    with btn:
+                        ui.html(f"<b>{html.escape(q.pick.upper())}</b> <span style='color:#666'>{html.escape(d)}</span>", sanitize=False)
+                    btn.tooltip("Click to unlock")
+                    return
+                if not MYSTERY.defs:
+                    ui.label("Definitions file not found (game_data/mystery_defs.json).").classes("text-xs").style("color: #B71C1C;")
+                    return
+                if not q.def_query.strip():
+                    return
+                res = self.mystery_results.get(i, [])
+                if not res:
+                    ui.label("No definition matches. Try fewer or different words.").classes("text-xs").style("color: #666666;")
+                    return
+                partial = res[0][2] < 1
+                shown = res[:8]
+                head = "No exact match; showing the closest" if partial else f"{len(res):,} {'match' if len(res) == 1 else 'matches'}"
+                if len(res) > len(shown):
+                    head += f" (showing {len(shown)})"
+                ui.label(head + ". Click one to lock it in.").classes("text-xs").style("color: #666666;")
+                for w, d, _score in shown:
+                    short = d if len(d) <= 110 else d[:107] + "…"
+                    can = " <span style='color:#2E7D32;font-weight:700'>✓ makeable</span>" if w in self.base_words else ""
+                    btn = ui.button(on_click=lambda _e, i=i, w=w: self._on_mystery_pick(i, w)).props("flat dense no-caps align=left").classes("babble-qhit w-full")
+                    with btn:
+                        ui.html(f"<b>{html.escape(w.upper())}</b>{can} <span style='color:#666'>{html.escape(short)}</span>", sanitize=False)
+
+        def _on_mystery_pick(self, i: int, word: str) -> None:
+            q = self.quests[i]
+            q.pick = "" if q.pick == word else word
+            self._save_quests()
+            self._render_mystery_hits(i)
+            self.run_applied_search(reset_pagination=True)
+
+        def _on_quest_field(self, i: int, field_name: str, value: Any) -> None:
+            if self._suppress_events:
+                return
+            q = self.quests[i]
+            if field_name == "kind":
+                self.quests[i] = QuestSlot(kind=str(value or ""))
+                self.mystery_hits.pop(i, None)
+                self.mystery_results.pop(i, None)
+                if value == "DefinitionWord":
+                    MYSTERY.load()
+            else:
+                setattr(q, field_name, str(value or ""))
+                if field_name == "def_len":
+                    q.pick = ""
+                    self._update_mystery_hits(i)
+            self._save_quests()
+            self._render_quest_slots()
+            self.run_applied_search(reset_pagination=True)
+
+        def _on_def_query(self, i: int, value: str) -> None:
+            if self._suppress_events:
+                return
+            q = self.quests[i]
+            q.def_query = str(value or "")
+            q.pick = ""
+            self._save_quests()
+            self._update_mystery_hits(i)
+            self.run_applied_search(reset_pagination=True)
+            self._render_mystery_hits(i)
+
+        def _on_quest_action(self, action: str, **kw) -> None:
+            q0 = self.quests[0]
+            if action == "done":
+                q0.done, q0.reward = True, ""
+            elif action == "undo":
+                q0.done, q0.reward = False, ""
+            elif action == "mod-slot":
+                q0.reward = "mod"
+            elif action == "reward-reset":
+                q0.reward = ""
+            elif action == "add-boost":
+                key, value = kw.get("key"), kw.get("value")
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    value = 0.0
+                if key not in GLOBAL_BUFF_BY_KEY or value <= 0:
+                    ui.notify("Enter the upgrade's value from the card.", type="warning")
+                    return
+                self.quest_boosts.append({"key": key, "value": value})
+                q0.reward = "global"
+                ui.notify(f"Added {boost_text(key, value)}", type="positive")
+            self._save_quests()
+            self._render_quest_slots()
+            self.run_applied_search(reset_pagination=False)
+
+        def _on_remove_boost(self, idx: int) -> None:
+            if 0 <= idx < len(self.quest_boosts):
+                self.quest_boosts.pop(idx)
+                self._save_quests()
+                self._render_quest_slots()
+                self.run_applied_search(reset_pagination=False)
+
+        def on_toggle_quest_collapse(self) -> None:
+            self.quest_collapsed = not self.quest_collapsed
+            self._save_quests()
+            self._render_quest_slots()
+
+        def on_toggle_quest_only(self) -> None:
+            self.quest_only = not self.quest_only
+            self._save_quests()
+            self._sync_pill_style(self.btn_quest_only, self.quest_only)
+            self.run_applied_search(reset_pagination=True)
+
+        def on_quest_new_level(self) -> None:
+            self.quests = [QuestSlot(), QuestSlot(), QuestSlot()]
+            self.mystery_hits.clear()
+            self.mystery_results.clear()
+            self._save_quests()
+            self._render_quest_slots()
+            self.run_applied_search(reset_pagination=True)
+
+        def _render_reward_box(self) -> None:
+            q0 = self.quests[0]
+            if q0.reward:
+                with ui.row().classes("items-center gap-2"):
+                    txt = "third mod slot on one building" if q0.reward == "mod" else "global upgrade added (listed above)"
+                    ui.label(f"Reward: {txt}").classes("text-xs font-bold").style("color: #2E7D32;")
+                    ui.button("change", on_click=lambda: self._on_quest_action("reward-reset")).props("flat dense no-caps size=sm").style("color: #1565C0;")
+                return
+            with ui.column().classes("w-full gap-1 babble-reward-box"):
+                ui.label("Which reward did you take?").classes("text-sm font-bold")
+                ui.label("Pick the global upgrade card you took. It's added to every matching word below.").classes("text-xs").style("color: #666666;")
+                opts = {k: f"{boost_text(k, v)} ({SCOPE_TEXT[sc]})" for k, _n, v, sc, _u in GLOBAL_BUFFS}
+                first = GLOBAL_BUFFS[0]
+                widgets: Dict[str, Any] = {}
+                sel = ui.select(
+                    options=opts, value=first[0],
+                    on_change=lambda e: widgets["val"].set_value(GLOBAL_BUFF_BY_KEY[e.value][2]) if e.value in GLOBAL_BUFF_BY_KEY else None,
+                ).props("outlined dense options-dense").classes("w-full babble-input")
+                with ui.row().classes("items-center gap-2 no-wrap"):
+                    val_inp = widgets["val"] = ui.number(value=first[2], step=0.25, min=0).props("outlined dense").classes("babble-input w-28")
+                    val_inp.tooltip("Value shown on the card")
+                    ui.button("ADD UPGRADE", on_click=lambda: self._on_quest_action("add-boost", key=sel.value, value=val_inp.value)).props("unelevated dense").classes("babble-pill-blue px-3 h-8 text-xs")
+                ui.button("TOOK THE 3RD MOD SLOT INSTEAD", on_click=lambda: self._on_quest_action("mod-slot")).props("unelevated dense").classes("babble-pill px-3 h-8 text-xs self-start")
+
+        def _render_quest_slot(self, i: int) -> None:
+            q = self.quests[i]
+            d = QUEST_KINDS.get(q.kind)
+            _bg, fg = SLOT_COLORS[i]
+            done = i == 0 and q.done
+            with ui.column().classes("babble-qslot gap-1.5 min-w-0" + (" babble-qslot-done" if done else "")).style(f"border-top: 3px solid {SLOT_COLORS[i][0]};"):
+                with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                    ui.label(SLOT_NAMES[i]).classes("babble-field-lbl").style(f"color: {fg};")
+                    self.quest_count_labels[i] = ui.label("").classes("text-xs font-bold").style("color: #595959;")
+                    ui.space()
+                    if i == 0 and d is not None:
+                        if done:
+                            ui.label("✓ COMPLETE").classes("text-xs font-bold").style("color: #2E7D32;")
+                            ui.button("UNDO", on_click=lambda: self._on_quest_action("undo")).props("unelevated dense").classes("babble-pill px-2 h-7 text-xs").tooltip("Mark the major quest as not finished")
+                        else:
+                            ui.button("✓ DONE", on_click=lambda: self._on_quest_action("done")).props("unelevated dense").classes("babble-pill px-2 h-7 text-xs").tooltip("Mark the major quest as finished")
+                ui.select(options=kind_options(i), value=q.kind, on_change=lambda e, i=i: self._on_quest_field(i, "kind", e.value)).props("outlined dense options-dense").classes("w-full babble-input")
+                if d is not None and d.title(q) != d.label:
+                    ui.label(d.title(q)).classes("text-sm font-bold").style("color: #111111;")
+                if d is not None and d.pool:
+                    ui.label("LETTER").classes("babble-field-lbl")
+                    ui.select(options={"": "Pick the letter…", **{ch: ch for ch in d.pool}}, value=q.letter, on_change=lambda e, i=i: self._on_quest_field(i, "letter", e.value)).props("outlined dense options-dense").classes("w-full babble-input")
+                if q.kind == "SpecificWord":
+                    ui.label("WORD").classes("babble-field-lbl")
+                    ui.select(options={"": "Any of the 24 goal words", **{w: w.upper() for w in QUEST_GOAL_WORDS}}, value=q.goal, on_change=lambda e, i=i: self._on_quest_field(i, "goal", e.value)).props("outlined dense options-dense").classes("w-full babble-input")
+                if q.kind == "DefinitionWord":
+                    ui.label("DEFINITION (OPTIONAL)").classes("babble-field-lbl")
+                    with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                        inp = ui.input(placeholder="Type or paste the definition…", value=q.def_query).props("outlined dense debounce=250").classes("flex-grow babble-input")
+                        inp.on_value_change(lambda e, i=i: self._on_def_query(i, e.value))
+                        ui.select(options={"": "4–5", "4": "4", "5": "5"}, value=q.def_len, on_change=lambda e, i=i: self._on_quest_field(i, "def_len", e.value)).props("outlined dense options-dense").classes("babble-input w-24").tooltip("Word length shown in the quest")
+                    self.mystery_hit_containers[i] = ui.column().classes("w-full gap-0.5")
+                    self._render_mystery_hits(i)
+                if done:
+                    self._render_reward_box()
+                if d is not None:
+                    note = " Not decided by words, so no words are flagged." if d.board else ""
+                    ui.label(d.desc + note).classes("text-xs").style("color: #666666;")
+
+        def _render_quest_slots(self) -> None:
+            if self.quest_panel_body is None:
+                return
+            self.btn_quest_collapse.set_text("▸" if self.quest_collapsed else "▾")
+            self._sync_pill_style(self.btn_quest_only, self.quest_only)
+
+            self.quest_boosts_row.clear()
+            self.quest_boosts_row.set_visibility(bool(self.quest_boosts))
+            with self.quest_boosts_row:
+                ui.label("GLOBAL UPGRADES").classes("babble-field-lbl")
+                for idx, b in enumerate(self.quest_boosts):
+                    with ui.row().classes("babble-boost-chip items-center gap-1 no-wrap"):
+                        ui.label(boost_text(b["key"], b["value"]))
+                        ui.button("✕", on_click=lambda _e, idx=idx: self._on_remove_boost(idx)).props("flat dense round size=xs").tooltip("Remove")
+
+            self.quest_summary_row.clear()
+            parts = [(i, q, QUEST_KINDS[q.kind]) for i, q in enumerate(self.quests) if q.kind in QUEST_KINDS]
+            self.quest_summary_row.set_visibility(self.quest_collapsed and bool(parts))
+            with self.quest_summary_row:
+                for i, q, d in parts:
+                    with ui.row().classes("items-center gap-1 no-wrap"):
+                        self._quest_flag(i, SLOT_TAGS[i])
+                        ui.label(d.title(q) + (" ✓" if i == 0 and q.done else "")).classes("text-xs font-bold").style("color: #333333;")
+
+            self.quest_panel_body.clear()
+            self.quest_count_labels.clear()
+            self.mystery_hit_containers.clear()
+            self.quest_panel_body.set_visibility(not self.quest_collapsed)
+            with self.quest_panel_body:
+                for i in range(3):
+                    self._render_quest_slot(i)
+            self._update_quest_count_labels()
+
+        def _update_quest_count_labels(self) -> None:
+            for i, lbl in self.quest_count_labels.items():
+                if lbl.is_deleted:
+                    continue
+                d = QUEST_KINDS.get(self.quests[i].kind)
+                n = self.quest_counts[i]
+                lbl.set_text(f"{n:,} {'word' if n == 1 else 'words'}" if (d is not None and not d.board and n is not None) else "")
+
+        def _build_quest_panel(self) -> None:
+            with ui.column().classes("w-full babble-panel gap-2"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-1.5"):
+                        self.btn_quest_collapse = ui.button("▾", on_click=self.on_toggle_quest_collapse).props("flat dense round size=sm").style("color: #595959;")
+                        self.btn_quest_collapse.tooltip("Show or hide quests")
+                        ui.label("ACTIVE QUESTS").classes("babble-field-lbl")
+                        ui.button("?", on_click=lambda: self.quest_dialog.open()).props("unelevated dense round size=xs").classes("babble-q-help").tooltip("All quests and their targets")
+                    with ui.row().classes("items-center gap-2"):
+                        self.btn_quest_only = ui.button("QUEST WORDS ONLY", on_click=self.on_toggle_quest_only).props("unelevated dense").classes("babble-pill px-3 h-9 text-xs")
+                        self.btn_quest_only.tooltip("Only list words that count toward an active quest")
+                        ui.button("NEW LEVEL", on_click=self.on_quest_new_level).props("unelevated dense").classes("babble-pill px-3 h-9 text-xs").tooltip("Clear all three quests and bring back the major quest")
+                self.quest_summary_row = ui.row().classes("w-full items-center gap-3 flex-wrap")
+                self.quest_boosts_row = ui.row().classes("w-full items-center gap-1.5 flex-wrap")
+                self.quest_panel_body = ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-3 gap-2")
+            self._render_quest_slots()
+
+        def _build_quest_dialog(self) -> None:
+            def rows(kinds: List[str]) -> str:
+                out = []
+                for k in kinds:
+                    d = QUEST_KINDS[k]
+                    finder = "<td class='no'>Board quest</td>" if d.board else "<td class='yes'>Flags words</td>"
+                    out.append(f"<tr><td>{html.escape(d.label)}</td><td>{html.escape(d.desc)}</td><td class='num'>{d.target:,}</td>{finder}</tr>")
+                return "".join(out)
+
+            head = "<thead><tr><th>Quest</th><th>Goal</th><th class='num'>Target</th><th>Finder</th></tr></thead>"
+            major = [k for k, d in QUEST_KINDS.items() if d.major]
+            minor = [k for k, d in QUEST_KINDS.items() if not d.major]
+            with ui.dialog() as self.quest_dialog, ui.card().classes("babble-quest-dialog"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Quests").classes("text-lg font-bold")
+                    ui.button("✕", on_click=self.quest_dialog.close).props("flat dense round")
+                ui.label(
+                    "Read from the game files. Each level has a major quest and minor quests, which reward a stat bonus. "
+                    "Below difficulty 4, major quest targets are scaled down (the triple-class quest is not). Word quests flag "
+                    "matching words with a MAJOR, Q1 or Q2 tag; board quests are shown as a reminder."
+                ).classes("text-sm").style("color: #595959;")
+                ui.label("MAJOR QUESTS").classes("babble-field-lbl")
+                ui.html(f"<table class='babble-quest-table'>{head}<tbody>{rows(major)}</tbody></table>", sanitize=False)
+                ui.label("MINOR QUESTS").classes("babble-field-lbl")
+                ui.html(f"<table class='babble-quest-table'>{head}<tbody>{rows(minor)}</tbody></table>", sanitize=False)
 
         # ---- Input & Control Handlers ----
         def _set_deferred_field(self, attr: str, value: Any) -> None:
@@ -526,22 +962,29 @@ def build_nicegui_app():
             if not self._suppress_events:
                 self._update_pending_indicator()
 
-        def on_length_change(self, e) -> None:
-            self.form_length = str(e.value or "ALL")
+        def on_length_change(self, which: str, e) -> None:
+            setattr(self, "form_min_len" if which == "min" else "form_max_len", str(e.value or "ALL"))
             if not self._suppress_events:
-                try:
-                    self.applied_query["length_filter"] = None if self.form_length == "ALL" else int(self.form_length)
-                except ValueError:
-                    self.applied_query["length_filter"] = None
+                self.applied_query["min_length"], self.applied_query["max_length"] = self._length_range()
                 self._update_pending_indicator()
                 self.run_applied_search(reset_pagination=True)
 
-        def on_resource_change(self, e) -> None:
-            self.form_effect = str(e.value or "")
-            if not self._suppress_events:
-                self.applied_query["effect_filter"] = self.form_effect
-                self._update_pending_indicator()
-                self.run_applied_search(reset_pagination=True)
+        def on_toggle_resource(self, effect: str) -> None:
+            if effect in self.form_effects:
+                self.form_effects.remove(effect)
+            else:
+                self.form_effects.append(effect)
+            self._sync_resource_controls()
+            self.applied_query["effect_filters"] = tuple(self.form_effects)
+            self._update_pending_indicator()
+            self.run_applied_search(reset_pagination=True)
+
+        def on_toggle_effect_mode(self) -> None:
+            self.form_effect_any = not self.form_effect_any
+            self._sync_resource_controls()
+            self.applied_query["effect_any"] = self.form_effect_any
+            self._update_pending_indicator()
+            self.run_applied_search(reset_pagination=True)
 
         def on_toggle_in_order(self) -> None:
             self.form_in_order = not self.form_in_order
@@ -570,9 +1013,10 @@ def build_nicegui_app():
             self._sync_clever_mode_button()
             self.run_applied_search(reset_pagination=True)
 
-        def on_toggle_sort_mode(self) -> None:
-            self.sort_mode = "alphabetical" if self.sort_mode == "value" else "value"
-            self._sync_sort_mode_button()
+        def on_sort_mode_change(self, e) -> None:
+            if self._suppress_events:
+                return
+            self.sort_mode = str(e.value or "value")
             self.run_applied_search(reset_pagination=True)
 
         def on_order_change(self, e) -> None:
@@ -616,7 +1060,8 @@ def build_nicegui_app():
 
         def on_toggle_stat_filter(self, stat_key: str) -> None:
             (self.selected_stat_filters.remove if stat_key in self.selected_stat_filters else self.selected_stat_filters.add)(stat_key)
-            self.sort_mode = "value"
+            if self.sort_mode == "alphabetical":
+                self.sort_mode = "value"
             selected = [k for k, _, _, _ in STAT_FILTERS if k in self.selected_stat_filters]
             self.sort_by = "combined_stats" if len(selected) > 1 else (selected[0] if selected else "points")
             self._sync_sort_mode_button()
@@ -651,8 +1096,10 @@ def build_nicegui_app():
         def on_reset(self) -> None:
             self._suppress_events = True
             try:
-                self.form_letters = self.form_contains = self.form_starts = self.form_ends = self.form_effect = ""
-                self.form_length = "ALL"
+                self.form_letters = self.form_contains = self.form_starts = self.form_ends = ""
+                self.form_min_len = self.form_max_len = "ALL"
+                self.form_effects = []
+                self.form_effect_any = False
                 self.form_in_order = self.form_exact_amount = False
                 self.selected_kinds = {"TOWER", "HARVESTER", "MOD"}
                 self.sort_by, self.sort_mode, self.descending = "points", "value", True
@@ -660,10 +1107,11 @@ def build_nicegui_app():
                 self.favorites_only = self.used_only = self.hide_used = False
                 self.selected_stat_filters.clear()
 
-                for widget in (self.inp_letters, self.inp_contains, self.inp_starts, self.inp_ends, self.sel_effect):
+                for widget in (self.inp_letters, self.inp_contains, self.inp_starts, self.inp_ends):
                     widget.value = ""
-                self.sel_length.value = "ALL"
+                self.sel_min_len.value = self.sel_max_len.value = "ALL"
                 self._sync_length_options()
+                self._sync_resource_controls()
                 self.sel_order.value = "Descending"
                 self._sync_kind_filter_controls()
                 self._sync_sort_mode_button()
@@ -798,6 +1246,7 @@ def build_nicegui_app():
             self._cancel_pending_stat_filter_search()
             self._cancel_pending_clever_search()
             q = self.applied_query
+            self._refresh_quest_context()
 
             if not GLOBAL_DB.units:
                 self.current_matches = []
@@ -826,13 +1275,17 @@ def build_nicegui_app():
                 self._render_results()
                 return
 
-            base_sort_by = "alphabetical" if self.sort_mode == "alphabetical" else ("points" if self.sort_by == "combined_stats" else self.sort_by)
+            if self.sort_mode in ("alphabetical", "length", "dps"):
+                base_sort_by = self.sort_mode
+            else:
+                base_sort_by = "points" if self.sort_by == "combined_stats" else self.sort_by
             favorites_key = frozenset(self.favorites) if self.favorites_only else None
             used_key = frozenset(self.used_words) if (self.used_only or self.hide_used) else None
-            effective_kinds = {"HARVESTER"} if q["effect_filter"] else self.selected_kinds
+            effective_kinds = {"HARVESTER"} if q["effect_filters"] else self.selected_kinds
             base_key = (
                 GLOBAL_DB.revision, q["available_letters"], q["starts_with"], q["ends_with"],
-                q["contains"], q["in_order"], q["exact_amount"], q["length_filter"], q["effect_filter"],
+                q["contains"], q["in_order"], q["exact_amount"], q["min_length"], q["max_length"],
+                q["effect_filters"], q["effect_any"],
                 self.favorites_only, favorites_key, self.used_only, self.hide_used, used_key,
                 frozenset(effective_kinds), self.show_two_letter_words,
             )
@@ -844,7 +1297,8 @@ def build_nicegui_app():
                 base_matches = GLOBAL_DB.search(
                     available_letters=q["available_letters"], starts_with=q["starts_with"], ends_with=q["ends_with"],
                     contains=q["contains"], in_order=q["in_order"], exact_amount=q["exact_amount"],
-                    length_filter=q["length_filter"], effect_filter=q["effect_filter"],
+                    min_length=q["min_length"], max_length=q["max_length"],
+                    effect_filters=list(q["effect_filters"]), effect_any=q["effect_any"],
                     favorites_only=self.favorites_only, favorites=self.favorites,
                     used_only=self.used_only, hide_used=self.hide_used, used_words=self.used_words,
                     kind_filters=effective_kinds, include_two_letter_words=self.show_two_letter_words,
@@ -864,6 +1318,51 @@ def build_nicegui_app():
                 self._cached_max_changes.clear()
                 self._cached_sorted_key = None
                 self._cached_sorted_matches = []
+
+            # Quests: count words per active quest; QUEST WORDS ONLY keeps just those words.
+            active = self._quest_active
+            quest_key = (
+                base_key, tuple(tuple(sorted(sq.to_json().items())) for sq in self.quests),
+                tuple(sorted((k, frozenset(v)) for k, v in self.mystery_hits.items())),
+            )
+            if quest_key != self._cached_quest_key:
+                counts: List[Optional[int]] = [None, None, None]
+                hit_n: Dict[int, int] = {}
+                if active:
+                    for i, _q, _d in active:
+                        counts[i] = 0
+                    ctx = self._quest_ctx
+                    for rec in base_matches:
+                        hits = quest_hits(rec, active, ctx)
+                        if hits:
+                            hit_n[id(rec)] = len(hits)
+                            for i in hits:
+                                counts[i] += 1
+                self._cached_quest_key = quest_key
+                self._cached_quest_counts = counts
+                self._cached_quest_hits = hit_n
+            self.quest_counts = list(self._cached_quest_counts)
+            quest_hit_n = self._cached_quest_hits
+            self.base_words = {r.word for r in base_matches}
+            quest_filtered = bool(active) and self.quest_only
+            if quest_filtered:
+                base_matches = [r for r in base_matches if id(r) in quest_hit_n]
+                stat_counts = [0] * len(STAT_FILTERS)
+                for rec in base_matches:
+                    mask = rec._positive_stat_mask
+                    while mask:
+                        bit = mask & -mask
+                        stat_counts[bit.bit_length() - 1] += 1
+                        mask ^= bit
+                self.stat_filter_counts = {key: stat_counts[i] for i, (key, _, _, _) in enumerate(STAT_FILTERS)}
+            if quest_filtered or self._max_changes_quest_filtered:
+                # Combined-stat scaling depends on which words are in the base list.
+                self._cached_max_changes.clear()
+            self._max_changes_quest_filtered = quest_filtered
+            self._update_quest_count_labels()
+            for i, sq in enumerate(self.quests):
+                if sq.kind == "DefinitionWord":
+                    self._render_mystery_hits(i)
             self._update_stat_filter_controls()
 
             selected_stats = [key for key, _, _, _ in STAT_FILTERS if key in self.selected_stat_filters]
@@ -880,7 +1379,7 @@ def build_nicegui_app():
             elif self.clever_mode:
                 matches = base_matches
             else:
-                sorted_key = (base_key, base_sort_by, self.descending, self.group_by_length)
+                sorted_key = (base_key, quest_key if quest_filtered else None, base_sort_by, self.descending, self.group_by_length)
                 if sorted_key == self._cached_sorted_key:
                     matches = self._cached_sorted_matches
                 else:
@@ -889,12 +1388,16 @@ def build_nicegui_app():
                     self._cached_sorted_key = sorted_key
                     self._cached_sorted_matches = matches
 
+            # Words that count for more quests first (stable, so the chosen sort holds within each tier).
+            if quest_filtered and len(active) > 1 and not self.group_by_length and not self.clever_mode:
+                matches = sorted(matches, key=lambda r: -quest_hit_n.get(id(r), 0))
+
             self.current_matches = matches
             if reset_pagination:
                 self._reset_pagination()
 
             if self.clever_mode:
-                clever_key = (base_key, frozenset(self.selected_stat_filters))
+                clever_key = (base_key, frozenset(self.selected_stat_filters), quest_key if quest_filtered else None)
                 if clever_key == self._cached_clever_key and self._cached_clever_result is not None:
                     combos, grouped, truncated = self._cached_clever_result
                     self.current_combinations, self.combinations_by_word_count, self.combinations_truncated = combos, grouped, truncated
@@ -956,7 +1459,10 @@ def build_nicegui_app():
                         ui.label("Type letters above and click FIND WORDS, or adjust your filters.").classes("text-sm").style("color: #777777;")
                     return
 
-                active_stat = self.sort_by if (self.sort_mode == "value" and self.sort_by not in ("points", "combined_stats")) else None
+                if self.sort_mode == "dps":
+                    active_stat = "dps"
+                else:
+                    active_stat = self.sort_by if (self.sort_mode == "value" and self.sort_by not in ("points", "combined_stats")) else None
                 valid_word = self._find_exact_valid_word(matches)
                 if valid_word is not None:
                     ui.label(f"{valid_word.word_upper} is a valid word").classes("text-sm font-bold").style("color: #087007;")
@@ -1087,6 +1593,7 @@ def build_nicegui_app():
                                 ui.label(f"({meta['display']})").classes("text-xs font-bold").style(f"color: {meta['color']};")
                                 if show_used and rec.word in self.used_words:
                                     ui.icon("check_circle", size="14px").style("color: #2E7D32;").tooltip("Used before")
+                                self._render_quest_flags(rec)
 
                     with ui.row().classes("items-center gap-1.5 no-wrap shrink-0"):
                         combo_val = sum(r.word_value for r in combination)
@@ -1134,6 +1641,7 @@ def build_nicegui_app():
                         ui.label(f"({meta['display']})").classes("text-sm font-bold leading-tight").style(f"color: {meta['color']};")
                         if self._has_used_words_data() and rec.word in self.used_words:
                             ui.icon("check_circle", size="16px").style("color: #2E7D32;").tooltip("Used before")
+                        self._render_quest_flags(rec)
 
                     if preview_stats is not None:
                         preview_row = ui.row().classes("items-center gap-x-2 gap-y-0.5 flex-wrap pl-7")
@@ -1145,6 +1653,7 @@ def build_nicegui_app():
                                     ui.label(val_str).classes(f"text-xs stat-{tone}")
                                     if lbl_str:
                                         ui.label(lbl_str).classes("text-xs").style("color: #111111;")
+                    self._render_boost_line(rec)
 
                 with ui.row().classes("items-start gap-2 shrink-0"):
                     with ui.row().classes("items-center gap-1.5 pt-0.5"):
@@ -2044,6 +2553,7 @@ def build_nicegui_app():
             ui.add_head_html(get_custom_css())
             self._build_settings_dialog()
             self._build_upgrades_dialog()
+            self._build_quest_dialog()
 
             with ui.column().classes("w-full babble-shell gap-3"):
                 # Header
@@ -2071,6 +2581,7 @@ def build_nicegui_app():
                             self.lbl_fav_count.set_visibility(False)
                             self.lbl_curse_count = ui.label("").classes("text-xs font-bold").style("color: #6E13BE;")
                             self.lbl_curse_count.set_visibility(False)
+                            self.lbl_quest_counts_row = ui.row().classes("items-center gap-2")
                             self.lbl_letter_count = ui.label("0 letters (browsing all)").classes("text-xs ml-auto").style("color: #666666;")
 
                         with ui.row().classes("w-full items-center gap-2 no-wrap"):
@@ -2091,7 +2602,7 @@ def build_nicegui_app():
 
                             with ui.column().classes("gap-1"):
                                 ui.label("SORT BY").classes("babble-field-lbl")
-                                self.btn_sort_mode = ui.button("VALUE", on_click=self.on_toggle_sort_mode).props("unelevated dense no-caps").classes("babble-pill px-3 h-9 text-xs")
+                                self.sel_sort = ui.select(options=SORT_MODE_OPTIONS, value=self.sort_mode, on_change=self.on_sort_mode_change).props("outlined dense options-dense").classes("babble-input w-40")
                             self._sync_sort_mode_button()
 
                             with ui.column().classes("gap-1"):
@@ -2133,7 +2644,7 @@ def build_nicegui_app():
 
                     # Row 4: Contains + In Order + Exact Amount
                     with ui.column().classes("w-full gap-1"):
-                        ui.label("CONTAINS").classes("babble-field-lbl")
+                        self._field_label("CONTAINS", "contains")
                         with ui.row().classes("w-full items-center gap-2 no-wrap"):
                             self.inp_contains = ui.input(placeholder="Letters that must appear in the word…", on_change=lambda e: self._set_deferred_field("form_contains", str(e.value or ""))).props("outlined dense").classes("flex-grow babble-input babble-uppercase")
                             self.inp_contains.on("keydown.enter", lambda _e: self.on_find_words())
@@ -2145,22 +2656,37 @@ def build_nicegui_app():
                     # Row 5: Starts / Ends / Length / Effect
                     with ui.element("div").classes("w-full grid grid-cols-1 sm:grid-cols-4 gap-2"):
                         with ui.column().classes("gap-1"):
-                            ui.label("STARTS").classes("babble-field-lbl")
+                            self._field_label("STARTS", "starts")
                             self.inp_starts = ui.input(placeholder="Prefix…", on_change=lambda e: self._set_deferred_field("form_starts", str(e.value or ""))).props("outlined dense").classes("w-full babble-input babble-uppercase")
                             self.inp_starts.on("keydown.enter", lambda _e: self.on_find_words())
                         with ui.column().classes("gap-1"):
-                            ui.label("ENDS").classes("babble-field-lbl")
+                            self._field_label("ENDS", "ends")
                             self.inp_ends = ui.input(placeholder="Suffix…", on_change=lambda e: self._set_deferred_field("form_ends", str(e.value or ""))).props("outlined dense").classes("w-full babble-input babble-uppercase")
                             self.inp_ends.on("keydown.enter", lambda _e: self.on_find_words())
                         with ui.column().classes("gap-1"):
                             ui.label("LENGTH").classes("babble-field-lbl")
-                            self.sel_length = ui.select(options=self._get_length_options(), value="ALL", on_change=self.on_length_change).props("outlined dense options-dense").classes("w-full babble-input")
+                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                self.sel_min_len = ui.select(options=self._get_length_options(), value="ALL", on_change=lambda e: self.on_length_change("min", e)).props("outlined dense options-dense").classes("flex-1 min-w-0 babble-input")
+                                self.sel_min_len.tooltip("Minimum length")
+                                ui.label("to").classes("text-xs").style("color: #595959;")
+                                self.sel_max_len = ui.select(options=self._get_length_options(), value="ALL", on_change=lambda e: self.on_length_change("max", e)).props("outlined dense options-dense").classes("flex-1 min-w-0 babble-input")
+                                self.sel_max_len.tooltip("Maximum length")
                         with ui.column().classes("gap-1"):
                             ui.label("RESOURCE").classes("babble-field-lbl")
-                            self.sel_effect = ui.select(options=RESOURCE_FILTER_OPTIONS, value="", on_change=self.on_resource_change).props("outlined dense options-dense").classes("w-full babble-input")
+                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                for effect, label in RESOURCE_FILTER_OPTIONS.items():
+                                    if not effect:
+                                        continue
+                                    self.resource_buttons[effect] = ui.button(label.upper(), on_click=lambda _e, ef=effect: self.on_toggle_resource(ef)).props("unelevated dense no-caps").classes("babble-pill flex-1 min-w-0 px-1 h-9 text-xs")
+                            self.btn_effect_mode = ui.button("MATCH ALL", on_click=self.on_toggle_effect_mode).props("unelevated dense no-caps").classes("babble-pill px-2 h-7 text-xs self-start")
+                            self.btn_effect_mode.tooltip("ALL: harvesters must gather every selected resource. ANY: at least one of them.")
+                            self._sync_resource_controls()
 
                     self.lbl_pending = ui.label("").classes("text-xs font-bold").style("color: #FF5604;")
                     self.lbl_pending.set_visibility(False)
+
+                # Quests Panel
+                self._build_quest_panel()
 
                 # Results Panel
                 with ui.column().classes("w-full babble-panel gap-2"):
