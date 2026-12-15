@@ -20,6 +20,23 @@ py -m pip install nicegui pywebview numpy pyinstaller
 ```
 After building it you would need to move the folder `game_data` into the newly created folder inside `\dist\TowersOfBabbleWordFinder` if you do not want to link the program directly to the game files.
 
+### macOS
+The program also runs on macOS. To run it from the source code, open Terminal in the program folder and run:
+```
+python3 -m venv .venv
+source .venv/bin/activate
+pip install nicegui pywebview numpy
+python TowersOfBabbleWordFinder.py
+```
+To build a Mac app, also install PyInstaller and Pillow (Pillow converts `icon.ico` to a Mac icon), then run:
+```
+pip install pyinstaller pillow
+python -m PyInstaller --onedir --windowed --clean --noconfirm --icon=icon.ico --add-data "outfit_font.ttf:." --add-data "game_data:game_data" TowersOfBabbleWordFinder.py
+```
+This creates `dist/TowersOfBabbleWordFinder.app` with the `game_data` folder already inside it. The app saves your favorites and settings in `~/Library/Application Support/TowersOfBabbleWordFinder`.
+
+To link the game on macOS, click BROWSE in the options and select the `Towers of Babble` folder. Steam installs it in `~/Library/Application Support/Steam/steamapps/common`.
+
 ## Open Source
 This is my first time publishing a repository publically and I am still in the process of learning. If you see anything wrong you are welcome to suggest/edit. I want this to be open source and I am very open to new features and bug fixes. The only thing is that I want it to match my design goals for the program, which are:
 - Runs locally and does not connect to the internet, with the exception of an (optional) dictionary definition of words upon requesting it. (currently a button that opens a link, though I want to look into a different approach.)
