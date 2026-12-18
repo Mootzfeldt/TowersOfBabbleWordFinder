@@ -198,7 +198,7 @@ function setSpell(on) {
   if (!on) $("inp-made").focus();
 }
 function syncMetaMode() {
-  const can = boardBuildings().length > 0;
+  const can = boardBuildings().length > 0 && !isHidden("meta_words");
   if (!can) spell = null;
   $("made-mode").hidden = !can;
   for (const b of $("made-mode").children) { const on = (b.dataset.mode === "meta") === !!spell; b.classList.toggle("on", on); b.setAttribute("aria-pressed", on); }
@@ -289,7 +289,7 @@ function classLine(r) {
 }
 function metaRowHtml() {
   const list = state.run.meta;
-  if (!list.length) return "";
+  if (!list.length || isHidden("meta_words")) return "";
   return `<div class="b-row"><span class="field-lbl">Meta words</span>${list.map((m) => {
     const plan = metaPlanned(m), ok = metaWhole(m), tip = ok || plan ? `${plan ? "Planned. " : ""}Each building gets ${metaReads(m).map(givesText).join(", ")}` : "Broken: one of its buildings is gone";
     const tiles = m.on.map((id, i) => { if (!id) return `<i class="todo">${m.w[i].toUpperCase()}</i>`; const b = boardItem(id), r = DB.byWord.get(b.w); return `<i class="c-${r ? r.meta.cls : "tower"}${b.gone ? " lost" : ""}">${m.w[i].toUpperCase()}</i>`; }).join("");
@@ -298,7 +298,7 @@ function metaRowHtml() {
 }
 function metaActionsHtml() {
   const m = state.run.meta.find((x) => x.id === metaPick);
-  if (!m) return "";
+  if (!m || isHidden("meta_words")) return "";
   const names = m.on.map((id, i) => (id ? boardItem(id).w.toUpperCase() : `${m.w[i].toUpperCase()}…`)).join(" · "), p = planFor();
   const find = m.on.map((id, i) => (id ? "" : `<button type="button" class="pill toggle small-pill${p && p.at === i ? " on" : ""}" data-seek="${i}" aria-pressed="${!!p && p.at === i}" title="List the ${m.w[i].toUpperCase()} buildings you can make. USE puts one here">FIND ${m.w[i].toUpperCase()} BUILDINGS</button>`)).join("");
   const line = metaPlanned(m) || metaWhole(m) ? `Each gets ${escapeHtml(metaReads(m).map(givesText).join(", "))}` : "Broken: one of its buildings is gone.";

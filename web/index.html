@@ -3,12 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Towers of Babble — Word Finder</title>
-  <meta name="description" content="Word finder for Towers of Babble: find towers, harvesters, and mods from your available letters.">
+  <title>Towers of Babble Word Finder: Best Words, Quests, and Void Levels</title>
+  <meta name="description" content="Free word finder for Towers of Babble. Find the best towers, harvesters, and mods from your letters, track quests, pick any level, and see Void level starting letters and relic offers.">
+  <link rel="canonical" href="https://sittch.github.io/TowersOfBabbleWordFinder/">
   <link rel="icon" href="icon.ico">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Towers of Babble Word Finder">
+  <meta property="og:title" content="Towers of Babble Word Finder">
+  <meta property="og:description" content="Free word finder for Towers of Babble. Find the best towers, harvesters, and mods from your letters, track quests, pick any level, and see Void level starting letters and relic offers.">
+  <meta property="og:url" content="https://sittch.github.io/TowersOfBabbleWordFinder/">
+  <meta property="og:image" content="https://sittch.github.io/TowersOfBabbleWordFinder/share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Towers of Babble Word Finder over a recolored Tower of Babel painting">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Towers of Babble Word Finder">
+  <meta name="twitter:description" content="Free word finder for Towers of Babble. Find the best towers, harvesters, and mods from your letters, track quests, pick any level, and see Void level starting letters and relic offers.">
+  <meta name="twitter:image" content="https://sittch.github.io/TowersOfBabbleWordFinder/share.jpg">
+  <script type="application/ld+json">
+  {"@context": "https://schema.org", "@type": "WebApplication", "name": "Towers of Babble Word Finder",
+    "url": "https://sittch.github.io/TowersOfBabbleWordFinder/", "description": "Free word finder for Towers of Babble. Find the best towers, harvesters, and mods from your letters, track quests, pick any level, and see Void level starting letters and relic offers.",
+    "applicationCategory": "GameApplication", "operatingSystem": "Any", "browserRequirements": "Requires JavaScript",
+    "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+    "author": {"@type": "Person", "name": "Sittch", "url": "https://github.com/Sittch"},
+    "about": {"@type": "VideoGame", "name": "Towers of Babble", "author": {"@type": "Organization", "name": "Everybody House Games"}}}
+  </script>
+  <link rel="preload" href="data/words.json" as="fetch" crossorigin>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;700;800&display=swap">
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;700;800&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;700;800&display=swap"></noscript>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -20,6 +44,7 @@
       </div>
       <div class="header-right">
         <button id="btn-help" class="head-btn" title="How to use" aria-label="How to use"><b class="head-q" aria-hidden="true">?</b><span>How to use</span></button>
+        <button id="btn-show" class="head-btn" title="Choose what to hide so you can discover it in the game" aria-label="Spoilers"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M2.1 3.5 3.5 2.1l18.4 18.4-1.4 1.4-3.4-3.4A10.6 10.6 0 0 1 12 19.5C6.9 19.5 2.9 16 1 12c.9-1.9 2.3-3.7 4-5zM12 4.5c5.1 0 9.1 3.5 11 7.5a12.6 12.6 0 0 1-3.3 4.4l-3.4-3.4A4.5 4.5 0 0 0 11 7.7L8.6 5.3A10.9 10.9 0 0 1 12 4.5zm-4.5 7.5a4.5 4.5 0 0 0 6.1 4.2l-1.6-1.6A2.5 2.5 0 0 1 9.4 12l-1.6-1.6c-.2.5-.3 1-.3 1.6z"/></svg><span>Spoilers</span><b id="show-count" class="head-count" hidden></b></button>
         <button id="btn-settings" class="head-btn" title="Settings and data files" aria-label="Settings">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M19.14 12.94a7.07 7.07 0 0 0 .05-.94 7.07 7.07 0 0 0-.05-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54A.48.48 0 0 0 13.92 2h-3.84a.48.48 0 0 0-.48.41l-.36 2.54a7.03 7.03 0 0 0-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.72 8.47a.48.48 0 0 0 .12.61l2.03 1.58a7.4 7.4 0 0 0 0 1.88l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.3.59.22l2.39-.96c.5.38 1.04.7 1.62.94l.36 2.54c.05.24.25.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54a7.03 7.03 0 0 0 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg><span>Settings</span>
         </button>
@@ -121,8 +146,7 @@
             <option value="desc">Descending</option>
             <option value="asc">Ascending</option>
           </select>
-          <select id="sel-class" class="text-input select sel-class" aria-label="Secret class" hidden></select>
-          <button type="button" id="btn-show" class="pill small-pill" title="Choose which details of words to show">SHOW / HIDE</button></span>
+          <select id="sel-class" class="text-input select sel-class" aria-label="Secret class" hidden></select></span>
       </div>
       <div id="limit-notes" class="limit-notes" role="status" hidden></div>
       <div class="row wrap gap-sm view-bar" role="group" aria-label="Show">
@@ -149,6 +173,25 @@
       <hr>
       <div id="results" class="results"></div>
     </section>
+
+    <details class="panel about">
+      <summary><h2>About this word finder</h2></summary>
+      <p>A free, fan-made word finder for <b>Towers of Babble</b>, the word-building tower defense game by Everybody House Games. Enter the letters on your rack to see every tower, harvester, and mod you can build, with stats read straight from the game files.</p>
+      <dl>
+        <dt>What is the best word in Towers of Babble?</dt>
+        <dd>It depends on your letters, the level, your upgrades, and your quests. Enter your letters and sort by value or DPS, or pick a stat such as attack speed or range. Add your letter upgrades, relics, harvest, and talents so every word shows the stats you'll really get.</dd>
+        <dt>Can it find words for a specific level?</dt>
+        <dd>Yes. <b>Level Select</b> finds any level by its word, difficulty, faction, map, or restrictions. It hides the words that level blocks and fills in its quests.</dd>
+        <dt>How do Void levels work?</dt>
+        <dd>On Void levels, your starting letters and every relic offer depend only on the level's word. Pick a Void level and the word finder fills in your starting letters and lists the relic offers in the order you'll get them.</dd>
+        <dt>Does it help with quests?</dt>
+        <dd>Set your major quest and two minor quests, and words that count toward them are flagged. Click a flag to show only those words.</dd>
+        <dt>Can it use all my tiles at once?</dt>
+        <dd>Turn on <b>Use all tiles</b> to see combinations of words that together use every letter you have, so you can clear your rack.</dd>
+        <dt>Is it official?</dt>
+        <dd>No. It's a fan-made tool, not affiliated with the developers. It builds on <a href="https://github.com/Mootzfeldt/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Levi's desktop word finder</a>, and the code is <a href="https://github.com/Sittch/TowersOfBabbleWordFinder" target="_blank" rel="noopener">on GitHub</a>.</dd>
+      </dl>
+    </details>
 
     <footer class="footer muted small">
       Word data extracted from the game files of Towers of Babble by Everybody House Games. Fan-made tool, not affiliated with the developers.
@@ -286,7 +329,7 @@
         <dt>Not included</dt><dd>Stats are for a newly placed building without mods, auras, or meta words.</dd>
       </dl></details>
       <details class="help-sec"><summary>Spoilers and saved data</summary><dl>
-        <dt>Show / hide</dt><dd>Above the results. Turn off any detail you'd rather discover yourself, such as secret classes or mystery answers.</dd>
+        <dt>Spoilers</dt><dd>At the top. Turn off anything you'd rather discover yourself, such as secret classes, cursed words, upcoming quests, or Void level letters and relics. Talents, relics, and the quest table can be blurred until you click them.</dd>
         <dt>Used words</dt><dd>A lifetime list, separate from <b>Words made</b>. <b>HIDE USED</b> and <b>✓ USED</b> filter by it. Import it from your game save, or clear it, in Settings.</dd>
         <dt>Saving</dt><dd>Everything is saved in this browser. Back up favorites and used words in Settings.</dd>
       </dl></details>
@@ -400,14 +443,17 @@
   <dialog id="dlg-show" class="dialog">
     <form method="dialog" class="dialog-inner">
       <div class="row between">
-        <h2>Show or hide details</h2>
+        <h2>Spoilers</h2>
         <button class="icon-btn" value="close" aria-label="Close">✕</button>
       </div>
-      <p class="small muted">Untick anything you would rather not see, for example secret classes you want to discover yourself. Everything is shown by default.</p>
+      <p class="small muted">Untick anything you'd rather discover yourself in the game. Everything is shown by default.</p>
       <h3>Word information</h3>
       <div id="show-info" class="show-grid"></div>
-      <h3>Stats</h3>
-      <div id="show-stats" class="show-grid"></div>
+      <h3>Levels</h3>
+      <div id="show-levels" class="show-grid"></div>
+      <h3>Lists</h3>
+      <p class="small muted">Hidden entries are blurred until you click them. The ones you've picked always show.</p>
+      <div id="show-lists" class="show-grid"></div>
       <div class="row end"><button type="button" class="pill" id="btn-hide-all">HIDE ALL</button><button type="button" class="pill" id="btn-show-all">SHOW ALL</button><button class="pill pill-blue" value="close">CLOSE</button></div>
     </form>
   </dialog>

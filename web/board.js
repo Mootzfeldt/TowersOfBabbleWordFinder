@@ -238,7 +238,7 @@ function boardActionsHtml(cur, isMod, rules) {
     else hint = `${whyNoSlot(cur)}.`;
     toggle("slot3", "3RD SLOT", cur.slot3, "Has the bonus mod slot from a major quest");
     toggle("start", "★ STARTING", cur.start, "You brought this building into the level");
-    if (rec && rec.isCursed) toggle("one", "ONE-SLOT CURSE", cur.one, "Its curse leaves it one mod slot");
+    if (rec && rec.isCursed && !isHidden("curse")) toggle("one", "ONE-SLOT CURSE", cur.one, "Its curse leaves it one mod slot");
     button("gone", "GONE", `Destroyed or deleted in the game. It stays in your words made.${rules.back ? " Its mods come back to you on this level." : ""}`);
   }
   button("remove", "REMOVE", "Added by mistake: take the word off your list");

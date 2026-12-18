@@ -281,7 +281,7 @@ const QUEST_KINDS = {
   WordsExactly6: wordsOf(7, "SIX-LETTER WORDS", "Make words of exactly 6 letters.", (r) => r.length === 6),
   WordsExactly7: wordsOf(4, "SEVEN-LETTER WORDS", "Make words of exactly 7 letters.", (r) => r.length === 7),
   Word12Plus: { major: true, target: 1, label: "A 12+ LETTER WORD", title: () => "A 12+ LETTER WORD", desc: "Make a word of 12 or more letters.", test: (r) => r.length >= 12 },
-  CursedWordsMade: wordsOf(6, "CURSED WORDS", "Make cursed words.", (r) => r.isCursed),
+  CursedWordsMade: wordsOf(6, "CURSED WORDS", "Make cursed words.", (r) => r.isCursed && !isHidden("curse")),
   RackClears: {
     major: true, target: 5, label: "5 RACK CLEARS", title: () => "5 RACK CLEARS",
     desc: "Use every letter on your rack. Flags words that use all your available letters.",
@@ -925,7 +925,7 @@ class UnitRecord {
     return this.deltas.map(([stat, op, val]) => [fmtDelta(op, val), prettyName(stat), "pos"]);
   }
 
-  get meta() { return this.isCursed ? KIND_META.CURSED : KIND_META[this.kind] || KIND_META.TOWER; }
+  get meta() { return this.isCursed && !isHidden("curse") ? KIND_META.CURSED : KIND_META[this.kind] || KIND_META.TOWER; }
 }
 
 const fmtDelta = (op, val) => (op === "mult" ? `×${fmtNum(val, 3)}` : op === "reduce" ? `-${fmtNum(val, 2)}s` : `+${fmtNum(val, 2)}`);
@@ -2027,7 +2027,7 @@ function detailsHtml(rec) {
         lineHtml(`+${fmtNum(val, 2)}`, prettyName(name), name === "crit" ? `<span>(${formatCritSummary(val)})</span>` : "")).join("");
       h.push(`<div class="col gap-xs">${lines}</div>`);
     }
-    if (rec.isCursed && rec.curseEffects.length && !isHidden("curse_effects")) {
+    if (rec.isCursed && rec.curseEffects.length && !isHidden("curse_effects") && !isHidden("curse")) {
       h.push(sepHtml("Possible curse effects"));
       h.push(rec.curseEffects.map((e) => `<div class="line">${escapeHtml(prettyName(e))}</div>`).join(""));
     }
@@ -2895,7 +2895,7 @@ function questSlotHtml(i) {
     : `<button type="button" class="mini done-btn" data-q-action="done" title="Mark this quest as finished and add its reward">✓ DONE</button>`) : "";
   if (done) extra.push(i === 0 ? rewardHtml(q) : minorRewardHtml());
   const alts = i === 0 && state.run.level && state.run.level.majors.some((m) => m[0] === q.kind) ? state.run.level.majors.filter((m) => m[0] !== q.kind) : [];
-  if (alts.length && !done) extra.push(`<div class="tiny muted">Depends on how much the map holds. Not what you see in game?${alts.map((m) => ` <button type="button" class="linkish" data-q-alt="${m[0]}">Use ${escapeHtml(questLabel(m))}</button>`).join("")}</div>`);
+  if (alts.length && !done && !isHidden("quest_order")) extra.push(`<div class="tiny muted">Depends on how much the map holds. Not what you see in game?${alts.map((m) => ` <button type="button" class="linkish" data-q-alt="${m[0]}">Use ${escapeHtml(questLabel(m))}</button>`).join("")}</div>`);
   const select = `<select class="text-input select" data-q="kind" aria-label="${SLOT_NAMES[i]}">${kindOptions(ids, q.kind)}</select>`;
   const guide = `<button type="button" class="q-help" data-q-guide title="All quests and their targets" aria-label="All quests and their targets">?</button>`;
   if (!def) return `<div class="qslot qs-${i} empty" data-slot="${i}"><span class="qflag qt-${i}">${SLOT_TAGS[i]}</span>${select}${i ? "" : guide}</div>`;
@@ -2972,7 +2972,8 @@ function renderQuestGuide() {
     const def = QUEST_KINDS[kind], slot = slotOf(kind), q = slot < 0 ? null : state.quests[slot];
     const compact = /^Words?(Exactly|\d+Plus)/.test(kind) && def.major;
     const how = def.pool ? `<span class="qg-tiles">${def.pool.split("").map((ch) => `<i>${ch}</i>`).join("")}</span>` : compact ? "" : `<span class="qg-how">${escapeHtml(QUEST_HOW[kind] || def.desc)}</span>`;
-    return `<li class="qg-item${slot < 0 ? "" : " mine"}"><b class="qg-n">${fmtInt((q && q.target) || def.target)}${def.target < 1000 ? "<small>×</small>" : ""}</b><span class="qg-text"><b>${escapeHtml(QUEST_SHORT[kind])}${slot < 0 ? "" : ` <span class="qflag qt-${slot}">${SLOT_TAGS[slot]}</span>`}${example ? ` <span class="qg-eg">${example.toUpperCase()}</span>` : ""}</b>${how}</span></li>`;
+    const hide = spoiled("quest_table", kind, slot >= 0);
+    return `<li class="qg-item${slot < 0 ? "" : " mine"}${hide ? ` spoiler"${spoilAttrs("quest_table", kind)}` : '"'}><b class="qg-n">${fmtInt((q && q.target) || def.target)}${def.target < 1000 ? "<small>×</small>" : ""}</b><span class="qg-text"><b>${escapeHtml(QUEST_SHORT[kind])}${slot < 0 ? "" : ` <span class="qflag qt-${slot}">${SLOT_TAGS[slot]}</span>`}${example ? ` <span class="qg-eg">${example.toUpperCase()}</span>` : ""}</b>${how}</span></li>`;
   };
   for (const major of [0, 1]) {
     $(`quest-guide-${major}`).innerHTML = QUEST_GUIDE.filter((g) => g[0] === major).map(([, name, note, items]) =>

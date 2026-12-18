@@ -51,10 +51,23 @@ const INFO_TOGGLES = [
   ["classes", "Secret classes"], ["semantic", "Semantic bonuses"], ["mystery", "Mystery word answers"],
   ["preview", "Stats under each word"], ["value", "Word value"],
   ["letters", "Letter upgrade breakdown"], ["curse_effects", "Possible curse effects"],
+  ["curse", "Cursed words"], ["meta_words", "Meta words"],
 ];
+const LEVEL_TOGGLES = [
+  ["quest_order", "Upcoming quests (Level Select, NEXT QUESTS, and other possible majors)"], ["void_loadout", "Void level starting letters and relic offers"],
+];
+// These lists stay usable: hidden entries are blurred until clicked.
+const LIST_TOGGLES = [["talents", "Talents (permanent and communal)"], ["relics", "Relics"], ["quest_table", "Quest table (the ? by the quests)"]];
+const SPOILER_KEYS = new Set([...INFO_TOGGLES, ...LEVEL_TOGGLES, ...LIST_TOGGLES].map(([k]) => k));
+// Blurred entries clicked open this visit, as "group:key".
+const revealed = new Set();
+/** Whether an entry of a blurred list stays blurred; `known` entries (picked or owned) never are. */
+const spoiled = (group, key, known = false) => isHidden(group) && !known && !revealed.has(`${group}:${key}`);
+const spoilAttrs = (group, key) => ` data-spoil="${group}:${key}" title="Spoiler: click to show"`;
 function loadHidden() {
   const raw = readStore(HIDE_KEY);
-  return new Set(Array.isArray(raw) ? raw.filter((k) => typeof k === "string" && k !== "difficulty") : []);
+  // Stats could be hidden one by one before; those are all shown again.
+  return new Set(Array.isArray(raw) ? raw.filter((k) => SPOILER_KEYS.has(k)) : []);
 }
 const isHidden = (key) => state.hidden.has(key);
 const HIDE_LABELS = {
@@ -71,7 +84,8 @@ const labelHidden = (label) => hiddenLabels.has(label);
 function renderShowDialog() {
   const box = ([key, label]) => `<label class="check"><input type="checkbox" data-show="${key}"${isHidden(key) ? "" : " checked"}> ${escapeHtml(label)}</label>`;
   $("show-info").innerHTML = INFO_TOGGLES.map(box).join("");
-  $("show-stats").innerHTML = STAT_FILTERS.filter(([k]) => k !== "class").map(([k]) => box([k, k === "toughness" ? "HP" : prettyName(k)])).join("");
+  $("show-levels").innerHTML = LEVEL_TOGGLES.map(box).join("");
+  $("show-lists").innerHTML = LIST_TOGGLES.map(box).join("");
 }
 function setHidden(keys, hide) {
   for (const k of keys) { if (hide) state.hidden.add(k); else state.hidden.delete(k); }
@@ -84,15 +98,26 @@ function setHidden(keys, hide) {
   if (keys.includes("mystery")) {
     for (const q of state.quests) if (q.answer) q.pick = hide ? "" : q.answer;
     saveQuests();
-    renderQuests();
   }
+  if (keys.includes("mystery") || keys.includes("quest_order")) renderQuests();
+  if (isHidden("quest_order")) { questPeek = false; lv.major = ""; }
+  if (isHidden("meta_words")) spell = null;
+  if (keys.some((k) => LIST_TOGGLES.some(([g]) => g === k))) for (const r of [...revealed]) if (keys.includes(r.split(":")[0])) revealed.delete(r);
+  if ($("dlg-upgrades").open) renderBonusTabs();
+  if ($("dlg-quests").open) renderQuestGuide();
+  renderBoard();
+  if (isHidden("void_loadout")) { relicPeek = false; lv.peek.clear(); }
+  renderQuestNext();
+  if ($("dlg-level").open) renderLevelResults();
   syncShowButton();
   renderLevelPanel();
   runSearch(false);
 }
 function syncShowButton() {
-  const n = state.hidden.size;
-  $("btn-show").textContent = n ? `SHOW / HIDE (${n} hidden)` : "SHOW / HIDE";
+  const n = state.hidden.size, badge = $("show-count");
+  badge.hidden = !n;
+  badge.textContent = n;
+  $("btn-show").title = n ? `Spoilers: ${n} hidden` : "Choose what to hide so you can discover it in the game";
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +747,7 @@ function levelStatsHtml(rec) {
 }
 
 function renderLevelResults() {
+  $("lv-major").hidden = isHidden("quest_order");
   const found = searchLevels(), shown = found.slice(0, lv.limit);
   $("lv-count").textContent = `${fmtInt(found.length)} ${found.length === 1 ? "level" : "levels"}`;
   $("lv-results").innerHTML = shown.length ? shown.map((i) => {
@@ -732,9 +758,9 @@ function renderLevelResults() {
       <div class="row between"><div class="row wrap gap-sm"><span class="unit-word c-${cls}">${info.word.toUpperCase()}</span>${rec ? `<span class="unit-kind c-${cls}">(${rec.meta.display})</span>${classFlagsHtml(rec)}` : ""}<span class="small">${levelMetaHtml(info)}</span></div>
         <button type="button" class="mini" data-lv-pick="${i}">SELECT</button></div>
       ${levelStatsHtml(rec)}
-      <div class="row wrap gap-sm">${restrictionChips(info)}${isVoid(info) ? `<button type="button" class="mini" data-lv-peek="${i}" aria-expanded="${lv.peek.has(i)}" title="Spoiler: what this level starts you with and offers first">${lv.peek.has(i) ? "HIDE" : "SHOW"} LETTERS AND RELICS</button>` : ""}</div>
-      ${isVoid(info) && lv.peek.has(i) ? voidPeekHtml(info) : ""}
-      <div class="row wrap gap-sm tiny bold">${maj ? `<span><span class="qflag qt-0">MAJOR</span> ${escapeHtml(maj)}</span>` : ""}${info.minors.slice(0, 2).map((m, k) => `<span><span class="qflag qt-${k + 1}">Q${k + 1}</span> ${escapeHtml(minorLabel(info, m))}</span>`).join("")}</div>
+      <div class="row wrap gap-sm">${restrictionChips(info)}${isVoid(info) && !isHidden("void_loadout") ? `<button type="button" class="mini" data-lv-peek="${i}" aria-expanded="${lv.peek.has(i)}" title="Spoiler: what this level starts you with and offers first">${lv.peek.has(i) ? "HIDE" : "SHOW"} LETTERS AND RELICS</button>` : ""}</div>
+      ${isVoid(info) && lv.peek.has(i) && !isHidden("void_loadout") ? voidPeekHtml(info) : ""}
+      ${isHidden("quest_order") ? "" : `<div class="row wrap gap-sm tiny bold">${maj ? `<span><span class="qflag qt-0">MAJOR</span> ${escapeHtml(maj)}</span>` : ""}${info.minors.slice(0, 2).map((m, k) => `<span><span class="qflag qt-${k + 1}">Q${k + 1}</span> ${escapeHtml(minorLabel(info, m))}</span>`).join("")}</div>`}
     </div>`;
   }).join("") + (found.length > shown.length ? `<div class="more-row"><span class="small bold muted">Showing ${fmtInt(shown.length)} of ${fmtInt(found.length)}</span><button type="button" class="pill" data-lv-more="1">SHOW ${fmtInt(Math.min(LV_PAGE, found.length - shown.length))} MORE</button></div>` : "")
     : emptyHtml("No levels match.", "Remove a filter or try another word.");
@@ -966,7 +992,7 @@ function renderLevelPanel() {
     bar.innerHTML = `<span class="level-name">${L.word.toUpperCase()}</span><span class="small">${levelMetaHtml(L)}</span>
       ${restrictionChips(L)}${gone ? `<span class="restr word">Used up: ${gone.toUpperCase().split("").join(" ")}</span>` : ""}
       <span class="lv-break"></span>${starter ? `<button type="button" class="pill toggle small-pill${run.starterOnly ? " on" : ""}" data-level="starter" aria-pressed="${run.starterOnly}" title="Only list buildings you may bring into this level">STARTING BUILDINGS</button>` : ""}
-        <button type="button" class="pill small-pill" data-level="filter" title="${run.levelFilter ? "Show words this level's restrictions don't allow, tagged BLOCKED" : "Hide words this level's restrictions don't allow"}">${run.levelFilter ? `SHOW BLOCKED${state.levelHidden ? ` (${fmtInt(state.levelHidden)})` : ""}` : "HIDE BLOCKED"}</button>${L.minors.length ? `<button type="button" class="pill toggle small-pill${questPeek ? " on" : ""}" data-level="next" aria-expanded="${questPeek}" aria-controls="quest-next" title="Spoiler: the minor quests coming up on this level">NEXT QUESTS</button>` : ""}${isVoid(L) ? `<button type="button" class="pill toggle small-pill${relicPeek ? " on" : ""}" data-level="relics" aria-expanded="${relicPeek}" aria-controls="relic-next" title="Spoiler: every relic this level offers, in order">RELIC OFFERS</button>` : ""}`;
+        <button type="button" class="pill small-pill" data-level="filter" title="${run.levelFilter ? "Show words this level's restrictions don't allow, tagged BLOCKED" : "Hide words this level's restrictions don't allow"}">${run.levelFilter ? `SHOW BLOCKED${state.levelHidden ? ` (${fmtInt(state.levelHidden)})` : ""}` : "HIDE BLOCKED"}</button>${L.minors.length && !isHidden("quest_order") ? `<button type="button" class="pill toggle small-pill${questPeek ? " on" : ""}" data-level="next" aria-expanded="${questPeek}" aria-controls="quest-next" title="Spoiler: the minor quests coming up on this level">NEXT QUESTS</button>` : ""}${isVoid(L) && !isHidden("void_loadout") ? `<button type="button" class="pill toggle small-pill${relicPeek ? " on" : ""}" data-level="relics" aria-expanded="${relicPeek}" aria-controls="relic-next" title="Spoiler: every relic this level offers, in order">RELIC OFFERS</button>` : ""}`;
   }
   renderRelicOffers();
   const chips = state.boosts.map((b, i) =>
@@ -1019,7 +1045,7 @@ function renderBonusTabs() {
   const q = relicQuery.trim().toLowerCase(), own = new Set(run.relics);
   const list = RELICS.filter(([, name, desc]) => !q || name.toLowerCase().includes(q) || desc.toLowerCase().includes(q))
     .sort((a, b) => own.has(b[0]) - own.has(a[0]) || cmpStr(a[1], b[1]));
-  $("relic-list").innerHTML = list.length ? list.map(([id, name, desc]) => `<button type="button" class="upg-choice${own.has(id) ? " active" : ""}" data-relic="${id}" aria-pressed="${own.has(id)}">
+  $("relic-list").innerHTML = list.length ? list.map(([id, name, desc]) => `<button type="button" class="upg-choice${own.has(id) ? " active" : ""}${spoiled("relics", id, own.has(id)) ? ` spoiler"${spoilAttrs("relics", id)}` : '"'} data-relic="${id}" aria-pressed="${own.has(id)}">
       <span class="row between relic-head"><b class="small">${name}</b>${RELICS_IN_STATS.has(id) ? `<span class="in-stats" title="Included in the stats shown">IN STATS</span>` : ""}</span><span class="tiny">${escapeHtml(desc)}</span></button>`).join("")
     : `<div class="small muted">No relic matches.</div>`;
 
@@ -1027,14 +1053,15 @@ function renderBonusTabs() {
 
   $("chk-talents").checked = run.talentsOn;
   $("talent-rows").classList.toggle("off", !run.talentsOn);
-  $("talent-rows").innerHTML = TALENT_ROWS.map((row, i) => `<div class="talent-row">${row.map(([name, desc, eff], j) => `<button type="button" class="upg-choice${run.talents[i] === j ? " active" : ""}" data-talent="${i}:${j}" aria-pressed="${run.talents[i] === j}"${run.talentsOn ? "" : " disabled"}><b class="small">${name}</b><span class="tiny">${desc}${eff ? "" : ` <span class="muted">(not a word stat)</span>`}</span></button>`).join("")}</div>`).join("");
+  $("talent-rows").innerHTML = TALENT_ROWS.map((row, i) => `<div class="talent-row">${row.map(([name, desc, eff], j) => { const hide = spoiled("talents", `${i}:${j}`, run.talents[i] === j); return `<button type="button" class="upg-choice${run.talents[i] === j ? " active" : ""}${hide ? ` spoiler"${spoilAttrs("talents", `${i}:${j}`)}` : '"'} data-talent="${i}:${j}" aria-pressed="${run.talents[i] === j}"${run.talentsOn ? "" : hide ? ' data-off="1"' : " disabled"}><b class="small">${name}</b><span class="tiny">${desc}${eff ? "" : ` <span class="muted">(not a word stat)</span>`}</span></button>`; }).join("")}</div>`).join("");
 
   const full = Object.keys(run.communal).length >= MAX_COMMUNAL;
   $("communal-list").innerHTML = COMMUNAL_TALENTS.map(([id, name, text, at, use]) => {
     const lv = run.communal[id] || 0, off = !lv && full;
     const what = text.replace("{0}", lv ? at[lv - 1] : `${at[0]} to ${at[4]}`);
     const btn = (n) => `<button type="button" class="com-lv${lv === n ? " on" : ""}" data-communal="${id}:${n}" aria-pressed="${lv === n}" aria-label="${name} ${n ? `level ${n}` : "off"}"${n ? ` title="${escapeHtml(text.replace("{0}", at[n - 1]))}"` : ""}${off && n ? " disabled" : ""}>${n || "OFF"}</button>`;
-    return `<div class="com-row${lv ? " active" : ""}${off ? " off" : ""}"><div class="com-text"><b class="small">${name}</b><span class="tiny">${escapeHtml(what)}${use ? ` <span class="in-stats" title="${use}">USED HERE</span>` : ""}</span></div><div class="com-lvs" role="group" aria-label="${name} level">${[0, 1, 2, 3, 4, 5].map(btn).join("")}</div></div>`;
+    const hide = spoiled("talents", id, !!lv);
+    return `<div class="com-row${lv ? " active" : ""}${off ? " off" : ""}${hide ? ` spoiler"${spoilAttrs("talents", id)}` : '"'}><div class="com-text"><b class="small">${name}</b><span class="tiny">${escapeHtml(what)}${use ? ` <span class="in-stats" title="${use}">USED HERE</span>` : ""}</span></div><div class="com-lvs" role="group" aria-label="${name} level">${[0, 1, 2, 3, 4, 5].map(btn).join("")}</div></div>`;
   }).join("");
   $("communal-note").textContent = full ? `That's all ${MAX_COMMUNAL} picks. Turn one off to choose another.` : "";
 }
@@ -1193,10 +1220,20 @@ function bindExtras() {
     renderBonusTabs();
   });
 
-  // Show / hide
+  // Spoilers: the first click on a blurred entry only shows it.
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest(".spoiler[data-spoil]");
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    revealed.add(el.dataset.spoil);
+    el.classList.remove("spoiler");
+    el.removeAttribute("title");
+    if (el.dataset.off) el.disabled = true;
+  }, true);
   $("btn-show").addEventListener("click", () => { renderShowDialog(); $("dlg-show").showModal(); });
   $("dlg-show").addEventListener("change", (e) => { const k = e.target.dataset.show; if (k) setHidden([k], !e.target.checked); });
-  const all = (hide) => { setHidden([...INFO_TOGGLES, ...STAT_FILTERS].map(([k]) => k).filter((k) => k !== "class"), hide); renderShowDialog(); };
+  const all = (hide) => { setHidden([...SPOILER_KEYS], hide); renderShowDialog(); };
   $("btn-show-all").addEventListener("click", () => all(false));
   $("btn-hide-all").addEventListener("click", () => all(true));
 }
