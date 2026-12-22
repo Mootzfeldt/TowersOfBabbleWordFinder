@@ -777,4 +777,8 @@ dist/TowersOfBabbleWordFinder/TowersOfBabbleWordFinder.exe.config
 # Desktop app data
 app_data/
 user_data.json
+
+.venv/
+build/
+dist/
 __pycache__/

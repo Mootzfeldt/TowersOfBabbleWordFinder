@@ -1,7 +1,5 @@
-/* Towers of Babble Word Finder — web version.
- * A browser port of the desktop app (wordfinder/ package): same data, search, sorting,
- * stat filters, clever mode, letter upgrades, semantic bonuses, favorites and used words,
- * running entirely client-side. */
+/* Towers of Babble Word Finder: the program's interface, shown in its window by wordfinder/webapp.py.
+ * Search, sorting, stat filters, clever mode, letter upgrades, semantic bonuses, favorites and used words. */
 "use strict";
 
 // ---------------------------------------------------------------------------
@@ -1162,7 +1160,7 @@ class SemanticIndex {
 async function gunzipIfNeeded(buf) {
   const bytes = new Uint8Array(buf);
   if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return buf; // already decoded (e.g. served with Content-Encoding)
-  if (typeof DecompressionStream === "undefined") throw new Error("This browser cannot decompress the semantic data");
+  if (typeof DecompressionStream === "undefined") throw new Error("This computer's system is too old to read the semantic data");
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
 
@@ -1203,11 +1201,11 @@ function bareFromBinary(buf) {
   return new SemanticIndex({ dims: meta.dims, topN: meta.full_n, fullN: meta.full_n, hostWords, hostVecs, qWords, qVecs, aWords, aVecs, thresholds });
 }
 
-/** Parse a semantic.json file (zlib+base64 sections) as written by the desktop app. */
+/** Parse a semantic.json file (zlib+base64 sections) as saved by earlier versions. */
 async function semanticFromJson(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Semantic JSON must be an object.");
   if (data.pairs == null && !("hosts" in data)) throw new Error("Semantic JSON is missing 'pairs' and 'hosts' data.");
-  if (typeof DecompressionStream === "undefined") throw new Error("This browser cannot decompress semantic JSON");
+  if (typeof DecompressionStream === "undefined") throw new Error("This computer's system is too old to read semantic JSON");
   const unz = async (b64) => {
     const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     return new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
@@ -1499,8 +1497,8 @@ function saveJson(key, value, errMsg) {
   catch { if (errMsg) toast(errMsg, "err"); return false; }
 }
 const loadWordSet = (key) => { const l = loadJson(key, []); return new Set(Array.isArray(l) ? l.filter((w) => typeof w === "string") : []); };
-const saveFavorites = () => saveJson(STORE.favorites, [...state.favorites].sort(), "Could not save favorites in this browser.");
-const saveUsed = () => saveJson(STORE.used, [...state.usedWords].sort(), "Could not save used words in this browser.");
+const saveFavorites = () => saveJson(STORE.favorites, [...state.favorites].sort(), "Could not save favorites.");
+const saveUsed = () => saveJson(STORE.used, [...state.usedWords].sort(), "Could not save used words.");
 const saveUpgrades = () => saveJson(STORE.upgrades, state.letterUpgrades);
 
 function savePrefs() {
@@ -2126,7 +2124,7 @@ function fillSemanticSection(el) {
   if (DB.semanticState !== "ready") {
     title.textContent = "Semantic bonuses (loading…)";
     input.hidden = true;
-    body.innerHTML = `<div class="row small muted"><div class="spinner tiny-spin"></div>Downloading semantic bonus data (about 15 MB, only once)…</div>`;
+    body.innerHTML = `<div class="row small muted"><div class="spinner tiny-spin"></div>Reading the semantic bonus data…</div>`;
     return;
   }
   const all = DB.semantic.bonusesFor(rec, DB.activeBlacklist);
@@ -2724,7 +2722,7 @@ function importUserData(text) {
   return `Imported ${fmtInt(nf2)} new favorites and ${fmtInt(nu)} new used words`;
 }
 
-/** Words the player has made: known_words.txt lines, or save.json's `sns_unlocked_v1` (same as the desktop app). */
+/** Words the player has made: known_words.txt lines, or save.json's `sns_unlocked_v1`. */
 function gameSaveWords(text, name) {
   const words = new Set();
   const trimmed = text.trim();
@@ -2795,9 +2793,16 @@ function bindFileInputs() {
   ud.onError = (err) => toast(`Could not import user data: ${err.message}`, "err");
   onFile("file-user-data", ud);
 
-  $("btn-export").addEventListener("click", () => {
+  $("btn-export").addEventListener("click", async () => {
     const data = { version: 1, favorites: [...state.favorites].sort(), used_words: [...state.usedWords].sort(), dictionary_url: state.dictionaryUrl };
-    const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+    const text = JSON.stringify(data, null, 2) + "\n";
+    if (window.pywebview && window.pywebview.api) { // the program's window can't download files, so ask where to save it
+      const res = await window.pywebview.api.save_export(text);
+      if (res.error) toast(`Could not export: ${res.error}`, "err");
+      else if (res.ok) toast("Exported your favorites and used words", "ok");
+      return;
+    }
+    const blob = new Blob([text], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "user_data.json";
@@ -3348,7 +3353,7 @@ async function boot() {
   } catch (err) {
     const box = $("loading");
     box.classList.add("error");
-    box.innerHTML = `<div><div class="bold">Could not load the word list.</div><div class="small">${escapeHtml(err.message)}. If you opened index.html directly from disk, serve the folder with a local web server instead (see README).</div></div>`;
+    box.innerHTML = `<div><div class="bold">Could not load the word list.</div><div class="small">${escapeHtml(err.message)}. Close the program and open it again. If that doesn't help, download it again.</div></div>`;
     return;
   }
   fillLengthOptions();

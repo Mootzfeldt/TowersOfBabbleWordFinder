@@ -22,13 +22,21 @@ def resolve_data_directory() -> Path:
 
 
 def resolve_data_search_roots() -> List[Path]:
-    """Search `<app_dir>/game_data` and `<cwd>/game_data` first, falling back to app root and cwd."""
+    """Search `<app_dir>/game_data`, `<cwd>/game_data` and a macOS .app's bundled game_data first, falling back to app root and cwd."""
     app_dir = resolve_app_directory()
     cwd = Path.cwd()
-    return list(dict.fromkeys((app_dir / DATA_DIR_NAME, cwd / DATA_DIR_NAME, app_dir, cwd)))
+    data_dirs = [app_dir / DATA_DIR_NAME, cwd / DATA_DIR_NAME]
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if sys.platform == "darwin" and bundle_dir:
+        # A macOS .app carries game_data inside its bundle, not next to the executable.
+        data_dirs.append(Path(bundle_dir) / DATA_DIR_NAME)
+    return list(dict.fromkeys((*data_dirs, app_dir, cwd)))
 
 
 def resolve_user_data_path() -> Path:
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        # Keep user data out of the .app bundle, where replacing the app would delete it.
+        return Path.home() / "Library" / "Application Support" / "TowersOfBabbleWordFinder" / "user_data.json"
     app_dir = resolve_app_directory()
     return app_dir / "user_data.json" if os.access(str(app_dir), os.W_OK) else Path.home() / "user_data.json"
 
@@ -91,6 +99,7 @@ def load_user_data_json(path: Path) -> Dict[str, Any]:
 
 
 def save_user_data_json(path: Path, user_data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(user_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

@@ -40,7 +40,7 @@
     <header class="header">
       <div>
         <h1><span class="brand">TOWERS OF BABBLE</span> <span class="brand-sub">WORD FINDER</span></h1>
-        <p class="muted small">Web app created by <a href="https://github.com/Sittch/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Sittch</a>. Original tool created by <a href="https://github.com/Mootzfeldt/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Levi</a>.</p>
+        <p class="muted small">Created by <a href="https://github.com/Mootzfeldt/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Levi</a>, with this interface by <a href="https://github.com/Sittch/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Sittch</a>.</p>
       </div>
       <div class="header-right">
         <button id="btn-help" class="head-btn" title="How to use" aria-label="How to use"><b class="head-q" aria-hidden="true">?</b><span>How to use</span></button>
@@ -55,7 +55,7 @@
       <div class="spinner"></div>
       <div>
         <div class="bold">Loading the word list…</div>
-        <div class="muted small" id="loading-detail">About 2 MB, only downloaded once.</div>
+        <div class="muted small" id="loading-detail">Reading the game data…</div>
       </div>
     </div>
 
@@ -189,13 +189,13 @@
         <dt>Can it use all my tiles at once?</dt>
         <dd>Turn on <b>Use all tiles</b> to see combinations of words that together use every letter you have, so you can clear your rack.</dd>
         <dt>Is it official?</dt>
-        <dd>No. It's a fan-made tool, not affiliated with the developers. It builds on <a href="https://github.com/Mootzfeldt/TowersOfBabbleWordFinder" target="_blank" rel="noopener">Levi's desktop word finder</a>, and the code is <a href="https://github.com/Sittch/TowersOfBabbleWordFinder" target="_blank" rel="noopener">on GitHub</a>.</dd>
+        <dd>No. It's a fan-made tool, not affiliated with the developers. The code is <a href="https://github.com/Mootzfeldt/TowersOfBabbleWordFinder" target="_blank" rel="noopener">on GitHub</a>.</dd>
       </dl>
     </details>
 
     <footer class="footer muted small">
       Word data extracted from the game files of Towers of Babble by Everybody House Games. Fan-made tool, not affiliated with the developers.
-      Favorites, used words, upgrades, levels, and quests are saved in this browser.
+      Favorites, used words, upgrades, levels, and quests are saved on this computer.
       Background: <i>The Tower of Babel</i> by Pieter Bruegel the Elder, about 1568 (public domain), recolored.
     </footer>
   </div>
@@ -208,8 +208,8 @@
       </div>
 
       <h3>Your data</h3>
-      <p class="small muted">Favorites and used words are stored in this browser. <b>USE</b> marks a word with a green check; click the check to remove it. Export them to back them up or move them to another device. The import also accepts the <code>user_data.json</code> file from the desktop app.</p>
-      <p class="small muted"><b>Import game save</b> replaces your used words with every word you have made in the game. Select <code>known_words.txt</code> and/or <code>save.json</code> (you can pick both at once) from your save folder. On Windows that is <code>%USERPROFILE%\AppData\LocalLow\EHG\TowersOfBabble</code>.</p>
+      <p class="small muted">Favorites and used words are saved on this computer. <b>USE</b> marks a word with a green check; click the check to remove it. Export them to back them up or move them to another computer. The import also accepts the <code>user_data.json</code> file from earlier versions.</p>
+      <p class="small muted"><b>Import game save</b> replaces your used words with every word you have made in the game. Select <code>known_words.txt</code> and/or <code>save.json</code> (you can pick both at once) from your save folder. On Windows that is <code>%USERPROFILE%\AppData\LocalLow\EHG\TowersOfBabble</code>, and on macOS it's <code>~/Library/Application Support/EHG/TowersOfBabble</code>.</p>
       <div class="row wrap gap-sm">
         <span class="badge" id="fav-total">0 favorites</span>
         <span class="badge" id="used-total">0 used words</span>
@@ -237,10 +237,10 @@
       <label class="check"><input type="checkbox" id="chk-blacklist" checked> Hide words the game has blacklisted (uses <code>blacklist.txt</code>)</label>
 
       <h3>Custom data files</h3>
-      <p class="small muted">The built-in game data is loaded automatically. If the game updates, you can load newer files here (they stay on your device and are only used until you reload the page).</p>
+      <p class="small muted">The game data is loaded automatically. If the game updates, link the game folder above, or load single files here. Files loaded here are only used until you close the program.</p>
       <div class="file-rows">
         <div class="file-row">
-          <div><div class="bold small">units.json</div><div class="tiny muted">From TowersOfBabble_Data/StreamingAssets</div></div>
+          <div><div class="bold small">units.json</div><div class="tiny muted">From the game's StreamingAssets folder</div></div>
           <span class="status" id="status-units">built-in</span>
           <label class="pill file-pill">LOAD<input type="file" id="file-units" accept=".json,application/json" hidden></label>
         </div>
@@ -255,7 +255,7 @@
           <label class="pill file-pill">LOAD<input type="file" id="file-blacklist" accept=".txt,text/plain" hidden></label>
         </div>
         <div class="file-row">
-          <div><div class="bold small">semantic.json</div><div class="tiny muted">Semantic bonus pairings, as saved by the desktop app</div></div>
+          <div><div class="bold small">semantic.json</div><div class="tiny muted">Semantic bonus pairings, as saved by earlier versions</div></div>
           <span class="status" id="status-semantic">built-in</span>
           <label class="pill file-pill">LOAD<input type="file" id="file-semantic" accept=".json,application/json" hidden></label>
         </div>
@@ -331,7 +331,7 @@
       <details class="help-sec"><summary>Spoilers and saved data</summary><dl>
         <dt>Spoilers</dt><dd>At the top. Turn off anything you'd rather discover yourself, such as secret classes, cursed words, upcoming quests, or Void level letters and relics. Talents, relics, and the quest table can be blurred until you click them.</dd>
         <dt>Used words</dt><dd>A lifetime list, separate from <b>Words made</b>. <b>HIDE USED</b> and <b>✓ USED</b> filter by it. Import it from your game save, or clear it, in Settings.</dd>
-        <dt>Saving</dt><dd>Everything is saved in this browser. Back up favorites and used words in Settings.</dd>
+        <dt>Saving</dt><dd>Everything is saved on this computer. Back up favorites and used words in Settings.</dd>
       </dl></details>
       <div class="row end"><button class="pill pill-blue" value="close">GOT IT</button></div>
     </form>

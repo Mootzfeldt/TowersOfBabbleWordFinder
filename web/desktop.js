@@ -1,6 +1,6 @@
 "use strict";
-// Only in the desktop app (pywebview): link the game folder, and keep used words in step with the game save.
-// In a browser `window.pywebview` never appears, so none of this runs.
+// What the program's window (pywebview) adds: link the game folder, and keep used words in step with the game save.
+// Without that window `window.pywebview` never appears, so none of this runs.
 
 const DESKTOP_MIGRATED = "tob-word-finder:desktop-migrated";
 
@@ -15,7 +15,7 @@ function whenDesktopReady() {
   });
 }
 
-/** Favorites and used words saved by the earlier desktop app, brought over once. */
+/** Favorites and used words saved by earlier versions, brought over once. */
 async function migrateDesktopData(api) {
   if (localStorage.getItem(DESKTOP_MIGRATED)) return;
   const old = await api.legacy_user_data();
@@ -70,7 +70,7 @@ async function linkGameFolder(api, folder) {
   box.insertAdjacentHTML("beforeend", `<p class="small bold">Reading the game files…</p>`);
   const res = await api.link_game_folder(folder);
   if (!res.ok) { toast(`Couldn't read the game folder: ${res.error}`, "err"); return renderDesktopSettings(api); }
-  toast(`Read ${fmtInt(res.units)} words from the game. Reloading…`, "ok");
+  toast(`Read ${fmtInt(res.units)} words from the game. Restarting…`, "ok");
   setTimeout(() => location.reload(), 1200);
 }
 
