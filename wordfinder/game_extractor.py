@@ -4,6 +4,7 @@ import json
 import os
 import re
 import struct
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -11,6 +12,14 @@ from .config import SCRABBLE_POINTS
 from .semantic import SemanticIndex
 from .storage import resolve_data_search_roots
 from .upgrades import UpgradeCatalog
+
+# Default Steam games folder, and where StreamingAssets sits inside the game's install folder.
+if sys.platform == "darwin":
+    STEAM_COMMON_DIR = str(Path.home() / "Library" / "Application Support" / "Steam" / "steamapps" / "common")
+    STREAMING_ASSETS_SUBDIR = "TowersOfBabble.app/Contents/Resources/Data/StreamingAssets"
+else:
+    STEAM_COMMON_DIR = r"C:\Program Files (x86)\Steam\steamapps\common"
+    STREAMING_ASSETS_SUBDIR = r"TowersOfBabble_Data\StreamingAssets"
 
 # Fallback defaults matching SticksAndStones.Data.CursedWords if Assembly-CSharp.dll is unavailable.
 _DEFAULT_CURSE_CONSTANTS: Dict[str, Any] = {
@@ -51,6 +60,7 @@ def resolve_game_data_dir(raw_path: str) -> Optional[Tuple[Path, Path]]:
     """
     Resolve a user-supplied path to `(game_root, TowersOfBabble_Data)`.
     Accepts the game root, `TowersOfBabble_Data`, or `StreamingAssets`.
+    On macOS the data folder is `TowersOfBabble.app/Contents/Resources/Data`, and the .app itself is also accepted.
     """
     cleaned = clean_folder_path(raw_path)
     if not cleaned:
@@ -76,6 +86,12 @@ def resolve_game_data_dir(raw_path: str) -> Optional[Tuple[Path, Path]]:
         data_dir = p.parent
         root = data_dir.parent if data_dir.name.lower() == "towersofbabble_data" else data_dir
         return root.resolve(), data_dir.resolve()
+
+    # Case 4 (macOS): game root or TowersOfBabble.app (data lives in TowersOfBabble.app/Contents/Resources/Data)
+    for app_bundle in (p / "TowersOfBabble.app", p):
+        data_dir = app_bundle / "Contents" / "Resources" / "Data"
+        if (data_dir / "StreamingAssets" / "units.json").is_file():
+            return app_bundle.parent.resolve(), data_dir.resolve()
 
     return None
 
@@ -397,7 +413,7 @@ def extract_game_files(raw_path: str) -> Dict[str, Any]:
     resolved = resolve_game_data_dir(raw_path)
     if resolved is None:
         raise ValueError(
-            "Could not find TowersOfBabble_Data\\StreamingAssets\\units.json in that folder."
+            f"Could not find {os.path.join(STREAMING_ASSETS_SUBDIR, 'units.json')} in that folder."
         )
     game_root, game_data_dir = resolved
     streaming = game_data_dir / "StreamingAssets"

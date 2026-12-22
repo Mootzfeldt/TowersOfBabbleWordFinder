@@ -3,6 +3,7 @@
 import asyncio
 import html
 import json
+import os
 import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -31,7 +32,7 @@ from .config import (
     pretty_name,
 )
 from .database import DB_LOAD_EVENT, GLOBAL_DB, UnitRecord, autoload_database, is_autoload_started
-from .game_extractor import build_cursed_units_from_text, clean_folder_path
+from .game_extractor import STEAM_COMMON_DIR, STREAMING_ASSETS_SUBDIR, build_cursed_units_from_text, clean_folder_path
 from .quests import (
     GLOBAL_BUFF_BY_KEY,
     GLOBAL_BUFFS,
@@ -2295,10 +2296,12 @@ def build_nicegui_app():
                 "upgrades": GLOBAL_DB.upgrades_source_size_bytes,
                 "user_data": self.user_data_size_bytes,
             }
+            streaming_assets = os.path.join("Towers of Babble", STREAMING_ASSETS_SUBDIR)
+            example_folder = os.path.join(STEAM_COMMON_DIR, "Towers of Babble")
             loaders = [
-                ("units", "UNITS JSON", r"The file that contains most of the games words and their stats. This is found inside the game files in Towers of Babble\TowersOfBabble_Data\StreamingAssets.", ".json", self._handle_units_upload),
+                ("units", "UNITS JSON", f"The file that contains most of the games words and their stats. This is found inside the game files in {streaming_assets}.", ".json", self._handle_units_upload),
                 ("cursed", "CURSED WORDS (JSON / TXT)", r"Extracted automatically when linking the game folder, or upload cursed_words.txt from StreamingAssets or a cursed_words.json file manually. (optional)", ".json,.txt", self._handle_cursed_upload),
-                ("blacklist", "BLACKLIST TXT", r"The file that contains the words the developer has blacklisted and therefore do not exist inside the game. This is found inside the game files in Towers of Babble\TowersOfBabble_Data\StreamingAssets. (optional, but will show invalid words in search result)", ".txt", self._handle_blacklist_upload),
+                ("blacklist", "BLACKLIST TXT", f"The file that contains the words the developer has blacklisted and therefore do not exist inside the game. This is found inside the game files in {streaming_assets}. (optional, but will show invalid words in search result)", ".txt", self._handle_blacklist_upload),
                 ("semantic", "SEMANTIC JSON", "Contains semantic bonus pairings between mods and towers/harvesters. Extracted automatically from resources.assets when linking the game folder, or loaded from game_data/semantic.json offline. (optional)", ".json", self._handle_semantic_upload),
                 ("upgrades", "UPGRADES JSON", "Contains per-letter upgrade types, tiers, and stat bonuses. Extracted automatically from balance.json and Assembly-CSharp.dll when linking the game folder, or loaded from game_data/upgrades.json offline. (optional)", ".json", self._handle_upgrades_upload),
                 ("user_data", "USER DATA JSON", "A file for storing your data. Currently stores favorite words, used words and custom settings (such as your dictionary link). Should be missing if this is the first time you have opened the program, will be made when you favorite/use a word or save settings.", ".json", self._handle_user_data_upload),
@@ -2313,13 +2316,13 @@ def build_nicegui_app():
                         ui.label("GAME FOLDER (AUTO-EXTRACT)").classes("text-xs font-bold").style("color: #222222;")
                         self.lbl_game_folder_status = ui.label("Not linked").classes("babble-file-status text-xs")
                     ui.label(
-                        r"Select or paste your Towers of Babble install folder (e.g. C:\Program Files (x86)\Steam\steamapps\common\Towers of Babble). "
+                        f"Select or paste your Towers of Babble install folder (e.g. {example_folder}). "
                         "Automatically loads units.json, blacklist.txt, cursed towers, semantic bonuses, letter upgrades, and syncs your in-game word dictionary into user_data.json on startup."
                     ).classes("text-xs leading-relaxed").style("color: #595959;")
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
                         self.inp_game_folder = ui.input(
                             value=self.game_folder,
-                            placeholder=r"C:\Program Files (x86)\Steam\steamapps\common\Towers of Babble",
+                            placeholder=example_folder,
                         ).props("outlined dense").classes("flex-grow babble-input")
                         self.inp_game_folder.on("keydown.enter", lambda _e: background_tasks.create(self._link_game_folder()))
                         ui.button("BROWSE", on_click=self._browse_game_folder).props("unelevated dense").classes("babble-pill px-3 h-9 text-xs")
@@ -2361,7 +2364,7 @@ def build_nicegui_app():
 
         async def _browse_game_folder(self) -> None:
             selected: Optional[str] = None
-            initial_dir = self.game_folder or r"C:\Program Files (x86)\Steam\steamapps\common"
+            initial_dir = self.game_folder or STEAM_COMMON_DIR
             if app.native.main_window is not None:
                 try:
                     import webview
