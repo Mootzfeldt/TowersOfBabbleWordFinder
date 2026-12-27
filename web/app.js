@@ -2726,7 +2726,7 @@ function importUserData(text) {
 function gameSaveWords(text, name) {
   const words = new Set();
   const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
+  if (name.toLowerCase().endsWith(".json") || trimmed.startsWith("{")) {
     const blob = JSON.parse(trimmed);
     const keys = blob && blob.keys, values = blob && blob.values;
     if (!Array.isArray(keys) || !Array.isArray(values)) throw new Error(`${name} is not a Towers of Babble save file.`);
