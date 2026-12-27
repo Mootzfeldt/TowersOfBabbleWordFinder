@@ -49,7 +49,7 @@ DISPLAY_NAMES: Dict[str, str] = {
     "heal_aura": "Heal Aura", "armor": "Armor", "armor_buff_aura": "Armor Aura",
     "crit": "Crit", "range": "Range", "burn": "Burn", "burn_aura": "Burn Aura",
     "poison": "Poison", "slow": "Slow", "slow_aura": "Slow Aura",
-    "knockback": "Knockback", "stun": "Stun", "multishot": "Multi Shot",
+    "knockback": "Knockback", "stun": "Stun", "multishot": "Multishot",
     "pierce": "Pierce", "armor_shred": "Shred", "splash": "Splash", "chain": "Chain",
     "res:ore": "Resource Ore", "res:crystal": "Resource Crystal", "res:wood": "Resource Wood",
     "harvest_amount": "Harvest Amount", "harvest_speed": "Harvest Speed",
