@@ -203,6 +203,29 @@ function letterCounts(word) {
   return counts;
 }
 
+/** Matcher for words that can be made from `letters` (? and * are one blank each), or null if no letters were entered. */
+function rackMatcher(letters) {
+  const avail = cleanRack(letters);
+  if (!avail) return null;
+  let wildcards = 0, rackMask = 0;
+  const rackCounts = new Uint8Array(26);
+  for (const ch of avail) {
+    if (ch === "?" || ch === "*") wildcards++;
+    else { const o = ch.charCodeAt(0) - 97; rackCounts[o]++; rackMask |= 1 << o; }
+  }
+  const rackLen = avail.length;
+  return (counts, length, mask = null) => {
+    if (length > rackLen) return false;
+    if (wildcards === 0 && mask !== null && mask & ~rackMask) return false;
+    let needed = 0;
+    for (let i = 0; i < 26; i++) {
+      const diff = counts[i] - rackCounts[i];
+      if (diff > 0 && (needed += diff) > wildcards) return false;
+    }
+    return true;
+  };
+}
+
 /** Remove the letters needed for `word` from the rack (exact letters first, then wildcards). */
 function consumeWordLetters(available, word) {
   const chars = [...available].filter((ch) => isRackChar(ch.toLowerCase())).map((ch) => ch.toUpperCase());
@@ -1364,7 +1387,7 @@ const DB = {
   },
 
   search(q) {
-    const avail = cleanRack(q.letters);
+    const fromRack = rackMatcher(q.letters);
     const starts = affixMatcher(q.starts, "start");
     const ends = affixMatcher(q.ends, "end");
     const cont = cleanLetters(q.contains);
@@ -1373,15 +1396,6 @@ const DB = {
     const contRaw = String(q.contains || "");
     const contQ = (contRaw.match(/\?/g) || []).length, contStar = contRaw.includes("*");
     const contLen = !q.inOrder && (contQ || contStar) ? cont.length + contQ : 0;
-    const useRack = avail.length > 0;
-    let wildcards = 0;
-    const rackCounts = new Uint8Array(26);
-    let rackMask = 0;
-    for (const ch of avail) {
-      if (ch === "?" || ch === "*") wildcards++;
-      else { const o = ch.charCodeAt(0) - 97; rackCounts[o]++; rackMask |= 1 << o; }
-    }
-    const rackLen = avail.length;
     const contCounts = letterCounts(cont);
     const contIdx = [];
     for (let i = 0; i < 26; i++) if (contCounts[i]) contIdx.push(i);
@@ -1399,17 +1413,7 @@ const DB = {
       if (!q.kinds.has(rec.kind)) continue;
       if (q.minLen !== null && rec.length < q.minLen) continue;
       if (q.maxLen !== null && rec.length > q.maxLen) continue;
-      if (useRack) {
-        if (rec.length > rackLen) continue;
-        if (wildcards === 0 && rec.mask & ~rackMask) continue;
-        let needed = 0;
-        const c = rec.counts;
-        for (let i = 0; i < 26; i++) {
-          const diff = c[i] - rackCounts[i];
-          if (diff > 0 && (needed += diff) > wildcards) break;
-        }
-        if (needed > wildcards) continue;
-      }
+      if (fromRack && !fromRack(rec.counts, rec.length, rec.mask)) continue;
       if (effects.length && rec.kind === "HARVESTER" && !(q.effectAny ? effects.some(hasTag) : effects.every(hasTag))) continue;
       const w = rec.word;
       if (starts && !starts(w)) continue;
@@ -1547,7 +1551,7 @@ const state = {
   groupLimits: new Map(),
   open: new Set(), // words whose detail panel is open
   openCombos: new Set(), // "wc:index"
-  semUi: new Map(), // word -> { filter, limit }
+  semUi: new Map(), // word -> { shown, filter, limit, sort, desc, stats }
   quests: loadQuests(),
   boosts: loadBoosts(),
   run: loadRun(), // level, relics, harvest, talents, words made (extras.js)
@@ -2096,7 +2100,7 @@ function upgradeBreakdownHtml(rec) {
 // Semantic bonus section (inside details)
 // ---------------------------------------------------------------------------
 function semUi(word) {
-  if (!state.semUi.has(word)) state.semUi.set(word, { filter: "", limit: SEMANTIC_PAGE_SIZE });
+  if (!state.semUi.has(word)) state.semUi.set(word, { shown: false, filter: "", limit: SEMANTIC_PAGE_SIZE, sort: "bonus", desc: true, stats: new Set() });
   return state.semUi.get(word);
 }
 
@@ -2105,8 +2109,11 @@ function semanticSectionHtml(rec) {
   if (DB.semanticState === "idle") loadSemantic();
   if (DB.semanticState === "error") return "";
   const ui = semUi(rec.word);
-  return `<div class="sem" data-sem="${rec.word}"><hr><div class="sem-head"><span class="field-lbl sem-title"></span>
-    <input type="search" class="text-input sem-filter" placeholder="SEARCH" value="${escapeHtml(ui.filter)}" aria-label="Search semantic bonuses for ${rec.word}" hidden></div>
+  return `<div class="sem" data-sem="${rec.word}"><hr><div class="sem-head"><button type="button" class="field-lbl sem-title" data-action="sem-fold" aria-expanded="${ui.shown}"></button>
+    <input type="search" class="text-input sem-filter upper" placeholder="LETTERS (? = WILDCARD)" spellcheck="false" value="${escapeHtml(ui.filter)}" aria-label="Search semantic bonuses for ${rec.word}" hidden>
+    <span class="sem-sort row gap-sm" hidden><select class="text-input select sem-sort-by" aria-label="Sort semantic bonuses">${SEM_SORTS.map(([v, l]) => `<option value="${v}"${ui.sort === v ? " selected" : ""}>${l}</option>`).join("")}</select>
+    <select class="text-input select sem-order" aria-label="Order"><option value="desc"${ui.desc ? " selected" : ""}>Descending</option><option value="asc"${ui.desc ? "" : " selected"}>Ascending</option></select></span></div>
+    <div class="sem-stats stat-filters" aria-label="Filter semantic bonuses by boosted stat" hidden></div>
     <div class="sem-body"></div></div>`;
 }
 
@@ -2121,33 +2128,75 @@ function fillSemanticSection(el) {
   const title = el.querySelector(".sem-title"), input = el.querySelector(".sem-filter"), body = el.querySelector(".sem-body");
   if (!rec || !title) return;
   if (DB.semanticState === "error") { el.remove(); return; }
-  if (DB.semanticState !== "ready") {
-    title.textContent = "Semantic bonuses (loading…)";
+  const ui = semUi(word), ready = DB.semanticState === "ready";
+  const all = ready ? DB.semantic.bonusesFor(rec, DB.activeBlacklist) : [];
+  title.textContent = `${ui.shown ? "▾" : "▸"} Semantic bonuses (${ready ? `${fmtInt(all.length)} total` : "loading…"})`;
+  title.setAttribute("aria-expanded", ui.shown);
+  if (!ready || !ui.shown) {
     input.hidden = true;
-    body.innerHTML = `<div class="row small muted"><div class="spinner tiny-spin"></div>Reading the semantic bonus data…</div>`;
+    el.querySelector(".sem-sort").hidden = true;
+    el.querySelector(".sem-stats").hidden = true;
+    body.innerHTML = ui.shown ? `<div class="row small muted"><div class="spinner tiny-spin"></div>Reading the semantic bonus data…</div>` : "";
     return;
   }
-  const all = DB.semantic.bonusesFor(rec, DB.activeBlacklist);
-  const ui = semUi(word);
-  const q = ui.filter.trim().toLowerCase();
-  const filtered = q ? all.filter(([w]) => w.includes(q)) : all;
-  title.textContent = `Semantic bonuses (${fmtInt(all.length)} total)`;
+  const fromRack = rackMatcher(ui.filter);
+  const q = !!fromRack;
+  const fromLetters = fromRack ? all.filter(([w]) => fromRack(letterCounts(w), w.length)) : all;
+  const statBox = el.querySelector(".sem-stats");
+  statBox.hidden = all.length === 0;
+  statBox.innerHTML = semStatChipsHtml(fromLetters, ui.stats);
+  const req = [...ui.stats].reduce((m, k) => m | BIT[k], 0);
+  const filtered = req ? fromLetters.filter(([w]) => { const p = DB.byWord.get(w); return p && (p.positiveMask & req) === req; }) : fromLetters;
   input.hidden = all.length === 0;
+  el.querySelector(".sem-sort").hidden = all.length === 0;
   if (!filtered.length) {
-    body.innerHTML = `<div class="small muted">${q ? "No matching semantic bonuses." : "No semantic bonuses for this word."}</div>`;
+    body.innerHTML = `<div class="small muted">${q || req ? "No matching semantic bonuses." : "No semantic bonuses for this word."}</div>`;
     return;
   }
-  const isMod = rec.kind === "MOD";
-  const visible = filtered.slice(0, ui.limit);
-  const chips = visible.map(([w, pct]) => {
+  const sorted = sortSemantic(filtered, ui);
+  const visible = sorted.slice(0, ui.limit);
+  const stat = activeStat();
+  const cards = visible.map(([w]) => {
     const p = DB.byWord.get(w);
-    const color = p ? p.meta.color : (isMod ? KIND_META.TOWER : KIND_META.MOD).color;
-    return `<span class="sem-chip" style="border-color:${color}"><span style="color:${color}">${escapeHtml(w.toUpperCase())}</span><span class="sem-pct">+${semPct(pct)}%</span></span>`;
+    if (!p) return `<div class="sem-row"><span class="bold">${escapeHtml(w.toUpperCase())}</span></div>`;
+    return `<div class="unit sem-unit k-${p.meta.cls}" data-word="${w}">${unitHeaderHtml(p, { chevron: false, preview: p.previewStats(stat) })}</div>`;
   }).join("");
-  const rem = filtered.length - visible.length;
-  body.innerHTML = `<div class="sem-list">${chips}</div>${rem > 0
-    ? `<div class="row between"><span class="tiny muted">Showing ${fmtInt(visible.length)} of ${fmtInt(filtered.length)}</span><button type="button" class="pill small-pill" data-action="sem-more">SHOW ${Math.min(SEMANTIC_PAGE_SIZE, rem)} MORE</button></div>`
+  const rem = sorted.length - visible.length;
+  body.innerHTML = `<div class="sem-list">${cards}</div>${rem > 0
+    ? `<div class="row between"><span class="tiny muted">Showing ${fmtInt(visible.length)} of ${fmtInt(sorted.length)}</span><button type="button" class="pill small-pill" data-action="sem-more">SHOW ALL</button></div>`
     : ""}`;
+}
+
+// Stat chips for a semantic bonus list, as on the main page (no DPS, curse or secret class: those aren't boosted stats).
+const SEM_STAT_KEYS = STAT_FILTERS.map(([k]) => k).filter((k) => !["dps", "curse", "class"].includes(k));
+/** The stat chips over a semantic list, each counting the words in `list` that boost it. */
+function semStatChipsHtml(list, on) {
+  const counts = new Map(SEM_STAT_KEYS.map((k) => [k, 0]));
+  for (const [w] of list) {
+    const p = DB.byWord.get(w);
+    if (p) for (const k of SEM_STAT_KEYS) if (p.positiveMask & BIT[k]) counts.set(k, counts.get(k) + 1);
+  }
+  return STAT_FILTERS.filter(([k]) => counts.has(k) && !isHidden(k)).map(([key, label, color]) => {
+    const sel = on.has(key), count = counts.get(key);
+    return `<button type="button" class="chip${sel ? " on" : ""}${count || sel ? "" : " zero"}" data-action="sem-stat" data-stat="${key}" style="background:${sel ? color : lighten(color)}" aria-pressed="${sel}"><span class="count">${fmtInt(count)}</span>${label}</button>`;
+  }).join("");
+}
+
+const SEM_SORTS = [["bonus", "Bonus"], ["value", "Value"], ["alphabetical", "Alphabetical"], ["length", "Length"]];
+/** The semantic bonus list in the order picked for it. Words that aren't in the word list go last. */
+function sortSemantic(list, ui) {
+  const sign = ui.desc ? -1 : 1, rec = (w) => DB.byWord.get(w);
+  const key = {
+    bonus: ([, pct]) => pct,
+    value: ([w]) => rec(w)?.wordValue ?? -Infinity,
+    length: ([w]) => w.length,
+  }[ui.sort];
+  return list.slice().sort((a, b) => {
+    if (ui.sort === "alphabetical") return (ui.desc ? 1 : -1) * cmpStr(b[0], a[0]);
+    const ka = key(a), kb = key(b);
+    if (ka === -Infinity || kb === -Infinity) return ka === kb ? 0 : ka === -Infinity ? 1 : -1;
+    return sign * (ka - kb) || b[1] - a[1] || cmpStr(a[0], b[0]);
+  });
 }
 
 let semanticLoading = null;
@@ -3276,9 +3325,20 @@ function bindEvents() {
       e.stopPropagation();
       if (a === "fav" && owner) return toggleFavorite(owner.dataset.word);
       if (a === "use" && owner) return useWord(owner.dataset.word);
+      if (a === "sem-fold") {
+        const sem = action.closest(".sem"), ui = semUi(sem.dataset.sem);
+        ui.shown = !ui.shown;
+        return fillSemanticSection(sem);
+      }
+      if (a === "sem-stat") {
+        const sem = action.closest(".sem"), ui = semUi(sem.dataset.sem), k = action.dataset.stat;
+        if (!ui.stats.delete(k)) ui.stats.add(k);
+        ui.limit = SEMANTIC_PAGE_SIZE;
+        return fillSemanticSection(sem);
+      }
       if (a === "sem-more") {
         const sem = action.closest(".sem");
-        semUi(sem.dataset.sem).limit += SEMANTIC_PAGE_SIZE;
+        semUi(sem.dataset.sem).limit = Infinity;
         return fillSemanticSection(sem);
       }
       if (a === "more") { state.visibleLimit += PAGE_SIZE; return rerenderKeepScroll(); }
@@ -3301,6 +3361,15 @@ function bindEvents() {
       e.preventDefault();
       if (e.target.classList.contains("unit")) toggleUnit(e.target); else toggleCombo(e.target);
     }
+  });
+  results.addEventListener("change", (e) => {
+    const t = e.target;
+    if (!t.classList.contains("sem-sort-by") && !t.classList.contains("sem-order")) return;
+    const sem = t.closest(".sem"), ui = semUi(sem.dataset.sem);
+    if (t.classList.contains("sem-sort-by")) ui.sort = SEM_SORTS.some(([v]) => v === t.value) ? t.value : "bonus";
+    else ui.desc = t.value === "desc";
+    ui.limit = SEMANTIC_PAGE_SIZE;
+    fillSemanticSection(sem);
   });
   results.addEventListener("input", (e) => {
     if (!e.target.classList.contains("sem-filter")) return;
