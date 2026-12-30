@@ -2183,9 +2183,20 @@ function semStatChipsHtml(list, on) {
 }
 
 const SEM_SORTS = [["bonus", "Bonus"], ["value", "Value"], ["alphabetical", "Alphabetical"], ["length", "Length"]];
-/** The semantic bonus list in the order picked for it. Words that aren't in the word list go last. */
+/** The semantic bonus list in the order picked for it. Words that aren't in the word list go last.
+    With stat chips on, Bonus sorts by how much of those stats each word gives (scaled as in sortCombined). */
 function sortSemantic(list, ui) {
   const sign = ui.desc ? -1 : 1, rec = (w) => DB.byWord.get(w);
+  if (ui.sort === "bonus" && ui.stats.size) {
+    const scales = [];
+    for (const k of ui.stats) {
+      let m = 0;
+      for (const [w] of list) { const v = rec(w)?.positiveChange(k); if (v != null && v > m) m = v; }
+      if (m > 0) scales.push([k, 1 / m]);
+    }
+    const score = new Map(list.map(([w]) => [w, scales.reduce((t, [k, inv]) => { const v = rec(w)?.positiveChange(k); return v != null ? t + v * inv : t; }, 0)]));
+    return list.slice().sort((x, y) => sign * (score.get(x[0]) - score.get(y[0])) || y[1] - x[1] || (rec(y[0])?.wordValue ?? 0) - (rec(x[0])?.wordValue ?? 0) || cmpStr(x[0], y[0]));
+  }
   const key = {
     bonus: ([, pct]) => pct,
     value: ([w]) => rec(w)?.wordValue ?? -Infinity,
